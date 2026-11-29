@@ -123,6 +123,9 @@
 .lm-cache-hint { display:flex; align-items:center; gap:8px; margin:0 12px 4px; padding:6px 10px; border:1px solid var(--lm-border); border-left:2px solid var(--lm-gold); border-radius:var(--lm-r); background:var(--lm-bg3); color:var(--lm-dim); font-size:11px; line-height:1.4; }
 .lm-cache-hint i { color:var(--lm-gold); flex-shrink:0; }
 .lm-radio-head { display:flex; align-items:center; gap:8px; padding:6px 12px; color:var(--lm-gold); font-size:12px; border-bottom:1px solid var(--lm-border); flex-shrink:0; }
+.lm-offline { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 12px; border-bottom:1px solid var(--lm-border); flex-shrink:0; color:var(--lm-dim); font-size:11px; }
+.lm-offline button { background:none; border:none; color:var(--lm-dim); width:26px; height:26px; cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:16px; padding:0; }
+.lm-offline button:hover, .lm-offline button.active { color:var(--lm-gold); }
 .lm-find { display:flex; align-items:center; gap:6px; padding:6px 12px; border-bottom:1px solid var(--lm-border); flex-shrink:0; }
 .lm-find > i { color:var(--lm-dim); font-size:11px; }
 .lm-find input { flex:1; background:var(--lm-bg3); border:1px solid var(--lm-border); color:var(--lm-text); padding:4px 10px; border-radius:var(--lm-r); font-family:var(--lm-body); font-size:12px; outline:none; transition:border-color .2s; }

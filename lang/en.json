@@ -118,5 +118,9 @@
   "LAZYMUSIC.TrackQuieter": "This track quieter",
   "LAZYMUSIC.TrackLouder": "This track louder",
   "LAZYMUSIC.Db": "dB",
-  "LAZYMUSIC.TrackGainHint": "How much this track is turned down so loud tracks match the common level. Adjust with the buttons next to it — remembered for this track"
+  "LAZYMUSIC.TrackGainHint": "How much this track is turned down so loud tracks match the common level. Adjust with the buttons next to it — remembered for this track",
+  "LAZYMUSIC.DownloadPlaylist": "Download playlist",
+  "LAZYMUSIC.DownloadCancel": "Cancel download",
+  "LAZYMUSIC.DownloadedOf": "Downloaded {n} of {all}",
+  "LAZYMUSIC.HelperDownDownload": "Lazy Music: the helper is not running — the download will start once you launch Foundry via the \"Foundry VTT (with music)\" shortcut."
 }

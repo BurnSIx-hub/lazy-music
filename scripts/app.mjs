@@ -7,6 +7,7 @@ import { YouTubeAPI }   from './youtube-api.mjs';
 import { LMSocket }     from './socket.mjs';
 import { LMMini }       from './mini-player.mjs';
 import { LMCache }      from './cache.mjs';
+import { LMOffline }    from './offline.mjs';
 import { LMPhone }      from './phone.mjs';
 import { PlayerReceiver } from './player-receiver.mjs';
 import { LMLog }        from './log.mjs';
@@ -197,7 +198,46 @@ export class LMApp extends HandlebarsApp {
   async _syncCacheState() {
     await Promise.all([LMCache.refresh(), this._pingHelper()]);
     this.render(false); // при закрытом окне это no-op
+    this._nameFiles();
+    LMOffline.onCached = (id, url) => { this._markCached(id); this._measure(id, url); };
+    LMOffline.kick();
     this._sweepLoudness();
+  }
+
+  /**
+   * Скачанное — под своими именами: помощник переименует файлы, названия
+   * которых мы знаем. Играющий не трогаем: у игроков он ещё грузится.
+   */
+  async _nameFiles() {
+    if (!game.user.isGM || this._helperAlive === false) return;
+    const own = LMSettings.getTrackNames();
+    const names = {};
+    const lists = [this.tracks, this.queue, ...LMSettings.getCustomPlaylists().map(p => p.tracks)];
+    for (const t of lists.flat()) {
+      if (!t?.title || t.id === this.track?.id || !LMCache.has(t.id) || names[t.id]) continue;
+      names[t.id] = { a: t.artist || '', t: own[t.id] || t.title };
+    }
+    const key = JSON.stringify(names);
+    if (key === this._named || key === '{}') return;
+    try {
+      const res = await fetch(`${LMApp.HELPER_URL}/api/cache/names`, { method: 'POST', body: key, signal: AbortSignal.timeout(10000) });
+      if (!res.ok) return;
+      this._named = key;
+      const { urls } = await res.json();
+      for (const [id, url] of Object.entries(urls ?? {})) LMCache.remember(id, url);
+    } catch { /* помощника нет — в другой раз */ }
+  }
+
+  /** «Скачать плейлист» — включить или выключить (offline.mjs). */
+  _toggleOffline() {
+    if (!this.playlist || this.searchMode) return;
+    const on = LMOffline.toggle(this.playlist.id, this.tracks);
+    if (on && this._helperAlive === false) ui.notifications.warn(L('HelperDownDownload'));
+    this.render(false);
+  }
+
+  _offlineText() {
+    return LF('DownloadedOf', { n: this.tracks.filter(t => LMCache.has(t.id)).length, all: this.tracks.length });
   }
 
   // ── Ровная громкость (loudness.mjs) ─────────────────────────────────────
@@ -307,6 +347,9 @@ export class LMApp extends HandlebarsApp {
       // Подсказка «как закэшировать» нужна, только если нескачанное реально есть
       cacheHint: this._helperAlive === false && uncached,
       searchMode: this.searchMode,
+      offlineShown: !this.searchMode && !!this.playlist && this.tracks.length > 0,
+      offlineOn: !!this.playlist && LMOffline.isOn(this.playlist.id),
+      offlineText: this.playlist ? this._offlineText() : '',
       radioView: this.searchMode ? this.radioView : null,
       findShown: this._findShown(),
       findQuery: this._findShown() ? (this._finds.get(this.playlist.id) ?? '') : '',
@@ -366,6 +409,7 @@ export class LMApp extends HandlebarsApp {
     });
     on('#lm-find-input',      'input', e => { this._finds.set(this.playlist?.id, e.target.value); this._applyFind(); });
     on('#lm-find-input',      'keydown', e => { if (e.key === 'Escape' && e.target.value) { e.preventDefault(); e.stopPropagation(); this._clearFind(); } });
+    on('#lm-offline',         'click', () => this._toggleOffline());
     on('#lm-find-clear',      'click', () => this._clearFind());
     on('#lm-sync-toggle',     'change', e => this._setSync(e.target.checked));
     on('#lm-open-cache',      'click', () => this._openCacheFolder());
@@ -526,6 +570,7 @@ export class LMApp extends HandlebarsApp {
       const tracks = await YouTubeAPI.getPlaylistItems(id);
       if (this.playlist?.id !== id) return; // пока грузился, открыли другой
       this.tracks = tracks;
+      LMOffline.seen(id, tracks);
       this.render(false);
       this._syncCacheState();
     } catch (e) {
@@ -618,6 +663,7 @@ export class LMApp extends HandlebarsApp {
     }
     this._followQueue();
     this.render(false);
+    LMOffline.kick(); // в плейлист, скачанный целиком, добавился трек
   }
 
   /**
@@ -775,7 +821,9 @@ export class LMApp extends HandlebarsApp {
     const h = LMApp.HELPER_URL;
     // Исполнитель и название — помощнику для копии с SoundCloud, когда YouTube
     // просит подтвердить, что не бот (helper.mjs, с 2.15.0)
-    const who = t => t?.artist && t?.title ? `&a=${encodeURIComponent(t.artist)}&t=${encodeURIComponent(t.title)}` : '';
+    // Своё название — для имени файла (с 2.16.0)
+    const who = t => (t?.title ? `&a=${encodeURIComponent(t.artist || '')}&t=${encodeURIComponent(t.title)}` : '') +
+      (t?.displayTitle && t.displayTitle !== t.title ? `&n=${encodeURIComponent(t.displayTitle)}` : '');
     const sources = [{
       name:        'помощник',
       local:       true, // качает в нашу же папку кэша — результат можно запомнить
@@ -1054,6 +1102,8 @@ export class LMApp extends HandlebarsApp {
       t.cached = true;
       el?.querySelector(`.lm-track[data-i="${i}"]`)?.classList.add('lm-cached');
     });
+    const count = el?.querySelector('#lm-offline-text');
+    if (count) count.textContent = this._offlineText();
   }
 
   // ── События HTML5-аудио GM (зеркало _onYTState) ───────────────────────────
@@ -1379,6 +1429,7 @@ export class LMApp extends HandlebarsApp {
     const el = this.element instanceof HTMLElement ? this.element : this.element?.[0];
     const nameEl = el?.querySelector(`.lm-track[data-i="${i}"] .lm-track-name`);
     if (nameEl) { nameEl.textContent = track.displayTitle; nameEl.classList.toggle('lm-renamed', hasCustom); }
+    this._nameFiles(); // файл — под новым названием
   }
 
   // ── Progress ──────────────────────────────────────────────────────────────

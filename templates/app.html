@@ -76,6 +76,13 @@
         </div>
       {{/if}}
 
+      {{#if offlineShown}}
+        <div class="lm-offline">
+          <span id="lm-offline-text">{{offlineText}}</span>
+          <button id="lm-offline" class="{{#if offlineOn}}active{{/if}}" title="{{#if offlineOn}}{{localize 'LAZYMUSIC.DownloadCancel'}}{{else}}{{localize 'LAZYMUSIC.DownloadPlaylist'}}{{/if}}"><i class="fas fa-circle-down"></i></button>
+        </div>
+      {{/if}}
+
       {{#if findShown}}
         <div class="lm-find">
           <i class="fas fa-filter"></i>

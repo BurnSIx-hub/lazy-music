@@ -7,6 +7,8 @@ import { LMSocket }       from './socket.mjs';
 import { LMSettings }     from './settings.mjs';
 import { PlayerReceiver } from './player-receiver.mjs';
 import { LMMini }         from './mini-player.mjs';
+import { LMCache }        from './cache.mjs';
+import { LMOffline }      from './offline.mjs';
 import { LMHub }          from './hub.mjs';
 import { LMLog }          from './log.mjs';
 import { LMLoudness }     from './loudness.mjs';
@@ -52,6 +54,12 @@ Hooks.once('ready', () => {
     // Не запущено — молча пропускается
     Hooks.on('lazyMusicLibrarySynced', change => LMApp._instance?._afterLibrarySync(change));
     LMHub.start();
+
+    // Плейлисты, отмеченные «скачать», — докачать
+    setTimeout(async () => {
+      await LMCache.refresh();
+      LMOffline.kick();
+    }, 15000);
   }
 
   // Мини-плеер (у всех) не имеет своего личного регулятора громкости:

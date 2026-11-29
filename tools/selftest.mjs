@@ -101,6 +101,17 @@ ok(LMCache.get('a1') === 'lazy-music-cache/a1.m4a', 'кэш: новое мест
 oldCacheFiles.length = 0;
 await LMCache.refresh();
 ok(!LMCache.has('o1') && LMCache.has('a1'), 'кэш: старого места нет — новое читается');
+// Имена с 2.16.0: «Исполнитель — Название [id]», адрес закодирован, как у Foundry
+cacheFiles.push(encodeURIComponent('Кино — Кукушка [live] [dQw4w9WgXcQ]'), encodeURIComponent('Song [Remix]'));
+await LMCache.refresh();
+ok(LMCache.has('dQw4w9WgXcQ') && LMCache.get('dQw4w9WgXcQ').startsWith('lazy-music-cache/%D0'), 'кэш: трек под своим именем найден по коду');
+ok(LMCache.has('Song [Remix]') && !LMCache.has('Remix'), 'кэш: [Remix] — не код');
+const slow = LMCache.refresh();
+LMCache.remember('dQw4w9WgXcQ', 'lazy-music-cache/new.m4a');
+await slow;
+ok(LMCache.get('dQw4w9WgXcQ') === 'lazy-music-cache/new.m4a', 'кэш: переименование во время обхода не теряется');
+cacheFiles.length -= 2;
+await LMCache.refresh();
 localStorage.setItem('lazy-music-sync-to-players', 'true');
 
 const save = lists => LMSettings.quietly(() => LMSettings.saveCustomPlaylists(lists));

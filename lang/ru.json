@@ -118,5 +118,9 @@
   "LAZYMUSIC.TrackQuieter": "Этот трек тише",
   "LAZYMUSIC.TrackLouder": "Этот трек громче",
   "LAZYMUSIC.Db": "дБ",
-  "LAZYMUSIC.TrackGainHint": "Насколько притушен этот трек, чтобы громкие не выбивались из общего уровня. Кнопками рядом можно подправить — запомнится для этого трека"
+  "LAZYMUSIC.TrackGainHint": "Насколько притушен этот трек, чтобы громкие не выбивались из общего уровня. Кнопками рядом можно подправить — запомнится для этого трека",
+  "LAZYMUSIC.DownloadPlaylist": "Скачать плейлист",
+  "LAZYMUSIC.DownloadCancel": "Отменить скачивание",
+  "LAZYMUSIC.DownloadedOf": "Скачано {n} из {all}",
+  "LAZYMUSIC.HelperDownDownload": "Lazy Music: помощник не запущен — скачивание начнётся, когда вы запустите Foundry ярлыком «Foundry VTT (с музыкой)»."
 }

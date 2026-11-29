@@ -13,6 +13,7 @@ const LS = {
   FAB_POS:      'lazy-music-fab-pos',
   SERVER_URL:   'lazy-music-server-url',
   CUSTOM_PLS:   'lazy-music-custom-playlists',
+  OFFLINE:      'lazy-music-offline',
   PHONE_ADDR:   'lazy-music-phone-address',
   PHONE_TOKEN:  'lazy-music-phone-token',
 };

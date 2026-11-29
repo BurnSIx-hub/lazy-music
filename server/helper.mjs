@@ -29,7 +29,10 @@
  *        YouTube просит подтвердить, что не бот, — копия с SoundCloud (с 2.15.0):
  *                                  → { ready: true, url: "…/<vid>.sc.m4a", sc: true }
  *   GET /api/yt/prefetch?id=<vid>[&a=…&t=…]  → { started: true }   (скачивание в фоне)
+ *        n=<своё название> — для имени файла; nosc=1 — без копии с SoundCloud
  *   GET /api/cache/status          → { files: n, bytes: n }
+ *   POST /api/cache/names {id: {a, t}} → { urls: {id: url} }   (переименовать файлы)
+ *   POST /api/cache/keep  [id, …]  → { kept: n }   (плейлисты целиком — не стирать)
  *   POST /api/cache/clear          → { cleared: n, freed: bytes }
  *   POST /api/cache/open           → { opened: true }    (открывает cache/ в Проводнике)
  *   GET  /api/ytdlp/version       → { version, ageDays }
@@ -84,20 +87,103 @@ function log(msg) {
 function cachedFile(id) {
   try {
     for (const e of Deno.readDirSync(CACHE)) {
-      if (!e.isFile || e.name.endsWith('.part')) continue;
-      const dot = e.name.lastIndexOf('.');
-      if (dot < 1) continue;
-      if (e.name.slice(0, dot) === id && AUDIO_EXT.has(e.name.slice(dot).toLowerCase())) return e.name;
+      if (e.isFile && audioName(e.name) && idOf(stemOf(e.name)) === id) return e.name;
     }
   } catch {}
   return null;
 }
 
-function trimCache() {
-  let files = [];
+// Имя файла — «Исполнитель — Название [код ролика].m4a» (с 2.16.0): в папке
+// видно, что это за трек, а находится он по коду. Старое имя — голый код —
+// читается тоже, так трек и качается. Правило то же, что у приложения на ПК
+// (cache.rs): оно читает этот кэш. Менять вместе, и cache.mjs тоже.
+
+/** Адрес файла — в том же виде, в каком его отдаёт обзор файлов Foundry. */
+const urlOf = file => `${CACHE_URL}/${encodeURIComponent(file)}`;
+const stemOf = name => name.slice(0, name.lastIndexOf('.'));
+const audioName = name => name.lastIndexOf('.') > 0 && AUDIO_EXT.has(name.slice(name.lastIndexOf('.')).toLowerCase());
+
+function idOf(stem) {
+  if (ID_RE.test(stem)) return stem;
+  return /^(?:.* )?\[([A-Za-z0-9_-]{11})\]$/.exec(stem)?.[1] ?? null;
+}
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const plain = s => String(s ?? '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, e) => {
+  const k = e.toLowerCase();
+  if (k[0] !== '#') return ENTITIES[k] ?? whole;
+  try { return String.fromCodePoint(k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10)); } catch { return whole; }
+});
+
+/** Имя файла без расширения; null — называть не по чему. */
+function nameFor(id, artist, title) {
+  const t = plain(title).trim();
+  if (!t || t === id || id.length !== 11) return null;
+  const a = plain(artist).trim().replace(/ - Topic$/, '').trim();
+  const full = !a || t.toLowerCase().includes(a.toLowerCase()) ? t : `${a} — ${t}`;
+  // Чего не пускает Windows, и % # — их портят адреса
+  const clean = full.replace(/[\x00-\x1f\x7f<>:"/\\|?*%#]/g, ' ').replace(/\s+/g, ' ').trim();
+  let short = '';
+  for (const c of clean) {
+    if (short.length + c.length > 120) break;
+    short += c;
+  }
+  short = short.replace(/^[. ]+|[. ]+$/g, '');
+  return short ? `${short} [${id}]` : null;
+}
+
+/** Файл трека — под его именем. Занят или имя неизвестно — остаётся как был. */
+function rename(id, file, artist, title) {
+  const stem = nameFor(id, artist, title);
+  if (!stem || stem === stemOf(file)) return file;
+  const to = stem + file.slice(file.lastIndexOf('.'));
+  try {
+    Deno.renameSync(`${CACHE}\\${file}`, `${CACHE}\\${to}`);
+    return to;
+  } catch {
+    return file;
+  }
+}
+
+/** Скачанное до 2.16.0: названия — у открытой службы YouTube, ключа не просит. */
+async function nameOld() {
+  const bare = [];
   try {
     for (const e of Deno.readDirSync(CACHE)) {
-      if (!e.isFile) continue;
+      const stem = stemOf(e.name);
+      if (e.isFile && audioName(e.name) && ID_RE.test(stem) && stem.length === 11) bare.push(stem);
+    }
+  } catch {}
+  let done = 0;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let id; (id = bare.shift()); ) {
+      try {
+        const r = await fetch(`https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=${id}`,
+          { signal: AbortSignal.timeout(10000) });
+        if (!r.ok) { await r.body?.cancel(); continue; }
+        const j = await r.json();
+        const file = inFlight.has(id) ? null : cachedFile(id);
+        if (file && rename(id, file, j.author_name, j.title) !== file) done++;
+      } catch {}
+    }
+  }));
+  if (done) log(`🏷️ Под своё имя переехало файлов: ${done}`);
+}
+
+// ── Плейлисты, скачанные целиком: их треки чистка не трогает ────────────────
+
+const KEPT = `${CACHE}\\kept.json`;
+
+function kept() {
+  try { return new Set(JSON.parse(Deno.readTextFileSync(KEPT))); } catch { return new Set(); }
+}
+
+function trimCache() {
+  let files = [];
+  const keep = kept();
+  try {
+    for (const e of Deno.readDirSync(CACHE)) {
+      if (!e.isFile || e.name === 'kept.json' || keep.has(idOf(stemOf(e.name)))) continue;
       const p = `${CACHE}\\${e.name}`;
       const st = Deno.statSync(p);
       files.push({ p, size: st.size, mtime: st.mtime?.getTime() ?? 0 });
@@ -145,6 +231,7 @@ function download(id, who = null) {
 async function _download(id, who) {
   const have = cachedFile(id);
   if (have) return { file: have, sc: false };
+  const named = file => ({ file: who ? rename(id, file, who.artist, who.name || who.title) : file, sc: false });
 
   await ready;
   await Deno.mkdir(CACHE, { recursive: true });
@@ -153,12 +240,12 @@ async function _download(id, who) {
   // Сначала быстрым путём, потом обычным — см. FAST_CLIENT
   try {
     try {
-      return { file: await ytdlp(id, true), sc: false };
+      return named(await ytdlp(id, true));
     } catch (e) {
       // Проверка «не бот» относится к адресу, а не к клиенту: обычный путь её не обойдёт
       if (e instanceof BotCheck) throw e;
       log(`↪️ ${id}: быстрый путь не вышел, качаю обычным`);
-      return { file: await ytdlp(id, false), sc: false };
+      return named(await ytdlp(id, false));
     }
   } catch (e) {
     // 18+ без входа не отдаст ни один путь — копия с SoundCloud выручит и тут
@@ -197,6 +284,7 @@ const botPaused = () => Date.now() < botUntil;
 
 /** Копия с SoundCloud: уже скачанная, или найти и скачать. Не вышло — исходная беда. */
 async function fromSoundcloud(id, who, why) {
+  if (who?.nosc) throw why;
   const have = scFile(id);
   if (have) return { file: have, sc: true };
   const found = await soundcloud(id, who).catch(e => { log(`⛔ ${id}: SoundCloud: ${e.message ?? e}`); return null; });
@@ -477,7 +565,9 @@ function json(obj, status = 200, origin = null) {
 function who(u) {
   const artist = (u.searchParams.get('a') ?? '').slice(0, 200);
   const title = (u.searchParams.get('t') ?? '').slice(0, 300);
-  return artist && title ? { artist, title } : null;
+  const name = (u.searchParams.get('n') ?? '').slice(0, 300);
+  const nosc = u.searchParams.get('nosc') === '1';
+  return title || name || nosc ? { artist, title, name, nosc } : null;
 }
 
 async function handler(req) {
@@ -509,9 +599,9 @@ async function handler(req) {
     if (!ID_RE.test(id)) return json({ ready: false, error: 'Некорректный ID видео' }, 400, origin);
     try {
       const { file, sc } = await download(id, who(u));
-      return json({ ready: true, url: `${CACHE_URL}/${file}`, sc }, 200, origin);
+      return json({ ready: true, url: urlOf(file), sc }, 200, origin);
     } catch (e) {
-      return json({ ready: false, error: String(e.message ?? e) }, 502, origin);
+      return json({ ready: false, error: String(e.message ?? e), bot: e instanceof BotCheck }, 502, origin);
     }
   }
 
@@ -551,11 +641,43 @@ async function handler(req) {
     }
   }
 
+  // Тело — без заголовка Content-Type: application/json, иначе браузер шлёт
+  // предварительный запрос, а его помощник не понимает
+  if (u.pathname === '/api/cache/names') {
+    if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, origin);
+    const names = await req.json().catch(() => null);
+    const urls = {};
+    try {
+      for (const e of [...Deno.readDirSync(CACHE)]) {
+        const vid = e.isFile && audioName(e.name) ? idOf(stemOf(e.name)) : null;
+        if (!vid || inFlight.has(vid) || !Object.hasOwn(names ?? {}, vid)) continue;
+        const n = names[vid];
+        const file = rename(vid, e.name, String(n?.a ?? '').slice(0, 200), String(n?.t ?? '').slice(0, 300));
+        if (file !== e.name) urls[vid] = urlOf(file);
+      }
+    } catch {}
+    return json({ urls }, 200, origin);
+  }
+
+  if (u.pathname === '/api/cache/keep') {
+    if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, origin);
+    const body = await req.json().catch(() => null);
+    if (!Array.isArray(body)) return json({ error: 'bad list' }, 400, origin);
+    const list = body.filter(x => typeof x === 'string' && ID_RE.test(x)).slice(0, 20000);
+    try {
+      await Deno.mkdir(CACHE, { recursive: true });
+      Deno.writeTextFileSync(KEPT, JSON.stringify(list));
+    } catch (e) {
+      return json({ error: String(e.message ?? e) }, 500, origin);
+    }
+    return json({ kept: list.length }, 200, origin);
+  }
+
   if (u.pathname === '/api/cache/status') {
     let files = 0, bytes = 0;
     try {
       for (const e of Deno.readDirSync(CACHE)) {
-        if (!e.isFile) continue;
+        if (!e.isFile || e.name === 'kept.json') continue;
         files++;
         try { bytes += Deno.statSync(`${CACHE}\\${e.name}`).size; } catch {}
       }
@@ -568,7 +690,7 @@ async function handler(req) {
     let cleared = 0, freed = 0;
     try {
       for (const e of [...Deno.readDirSync(CACHE)]) {
-        if (!e.isFile) continue;
+        if (!e.isFile || e.name === 'kept.json') continue;
         const p = `${CACHE}\\${e.name}`;
         try {
           const size = Deno.statSync(p).size;
@@ -774,3 +896,4 @@ moveOldCache();
 tellWhere();
 ready = syncYtdlp().catch(e => log(`⚠️ yt-dlp из модуля не взят: ${e.message ?? e}`));
 trimCache();
+nameOld();
