@@ -122,5 +122,19 @@
   "LAZYMUSIC.DownloadPlaylist": "Скачать плейлист",
   "LAZYMUSIC.DownloadCancel": "Отменить скачивание",
   "LAZYMUSIC.DownloadedOf": "Скачано {n} из {all}",
-  "LAZYMUSIC.HelperDownDownload": "Lazy Music: помощник не запущен — скачивание начнётся, когда вы запустите Foundry ярлыком «Foundry VTT (с музыкой)»."
+  "LAZYMUSIC.HelperDownDownload": "Lazy Music: помощник не запущен — скачивание начнётся, когда вы запустите Foundry ярлыком «Foundry VTT (с музыкой)».",
+  "LAZYMUSIC.Settings.HubSync": "Сводить свои плейлисты с Lazy Music на ПК",
+  "LAZYMUSIC.Settings.HubSyncHint": "Для этого мира. Выключите в пробных мирах, чтобы они не трогали настоящую библиотеку на ПК и телефоне.",
+  "LAZYMUSIC.StorageBroken": "Lazy Music: свои плейлисты не читаются ({key}). Сводка с ПК остановлена до перезагрузки, сырые данные отложены в {key}-bad.",
+  "LAZYMUSIC.DeletePlaylistTitle": "Удалить плейлист",
+  "LAZYMUSIC.DeletePlaylistCustom": "Удалить «{name}» ({n} треков)? Он исчезнет и на ПК, и на телефоне.",
+  "LAZYMUSIC.DeletePlaylistYT": "Убрать «{name}» из списка? Сам плейлист на YouTube останется.",
+  "LAZYMUSIC.HubLossTitle": "Сводка с ПК удаляет много",
+  "LAZYMUSIC.HubLossIntro": "Lazy Music на ПК прислал библиотеку, в которой нет:",
+  "LAZYMUSIC.HubLossLists": "плейлистов: {n}",
+  "LAZYMUSIC.HubLossTracks": "треков в оставшихся плейлистах: {n}",
+  "LAZYMUSIC.HubLossNames": "своих названий треков: {n}",
+  "LAZYMUSIC.HubLossChoice": "Если вы их не удаляли, нажмите «Оставить» — они вернутся на ПК и телефон. «Удалить» — удалить и здесь.",
+  "LAZYMUSIC.HubLossKeep": "Оставить",
+  "LAZYMUSIC.HubLossDelete": "Удалить"
 }

@@ -577,6 +577,13 @@ async function handler(req) {
 
   // The helper is a local desktop companion. Do not expose its download and
   // cache-management endpoints to arbitrary websites opened in the GM browser.
+  // Без Origin браузер шлёт простые запросы чужих страниц (<img src>,
+  // <audio src>) — их узнаём по Sec-Fetch-Site. curl и прочие программы этого
+  // заголовка не шлют и проходят, как раньше
+  if (!origin) {
+    const site = req.headers.get('sec-fetch-site');
+    if (site && site !== 'same-origin' && site !== 'none') return json({ error: 'origin not allowed' }, 403);
+  }
   if (origin) {
     let host = '';
     // URL.hostname keeps the brackets around IPv6 literals — strip them.

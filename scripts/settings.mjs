@@ -16,7 +16,13 @@ const LS = {
   OFFLINE:      'lazy-music-offline',
   PHONE_ADDR:   'lazy-music-phone-address',
   PHONE_TOKEN:  'lazy-music-phone-token',
+  BACKUPS:      'lazy-music-backups',
 };
+
+const BACKUPS_KEEP = 5;
+
+/** Имена списков сравниваются без регистра и краевых пробелов — как в центре на ПК. */
+export const normName = n => String(n ?? '').trim().toLowerCase();
 
 export { MODULE_ID, LS };
 
@@ -45,6 +51,9 @@ export class LMSettings {
       ['youtubeApiKey',    String,  '',    true,  'client', 'LAZYMUSIC.Settings.YouTubeApiKey',    'LAZYMUSIC.Settings.YouTubeApiKeyHint'],
       ['serverUrl',        String,  '',    true,  'client', 'LAZYMUSIC.Settings.ServerUrl',        'LAZYMUSIC.Settings.ServerUrlHint'],
       ['syncToPlayers',    Boolean, true,  true,  'world',  'LAZYMUSIC.Settings.SyncToPlayers',    'LAZYMUSIC.Settings.SyncToPlayersHint'],
+      // Сводка своих списков с приложением на ПК — у каждого мира своя:
+      // пробный мир не должен сводиться с настоящей библиотекой
+      ['hubSync',          Boolean, true,  true,  'world',  'LAZYMUSIC.Settings.HubSync',          'LAZYMUSIC.Settings.HubSyncHint'],
       // Телефон настраивается в своём окне, а не здесь: адрес и код человек
       // переписывает с экрана телефона разом, и разносить их по двум местам
       // незачем. config: false — в общем списке настроек их не показываем
@@ -158,10 +167,36 @@ export class LMSettings {
     return id;
   }
 
+  /**
+   * Хранилище не читается. Пустым его считать нельзя: сводка разослала бы
+   * «всё удалено» на ПК и телефон. Сырое откладывается в `…-bad`, сводка
+   * до перезагрузки стоит (hub.mjs), Мастеру — одно предупреждение.
+   */
+  static broken = false;
+
+  static _unreadable(key, raw) {
+    if (!this.broken) {
+      try { if (localStorage.getItem(`${key}-bad`) === null) localStorage.setItem(`${key}-bad`, raw); } catch {}
+      console.error(`Lazy Music | хранилище ${key} не читается, сырое отложено в ${key}-bad`);
+      try { ui.notifications?.error(game.i18n.format('LAZYMUSIC.StorageBroken', { key })); } catch {}
+    }
+    this.broken = true;
+  }
+
+  static _readJson(key, fallback, valid) {
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw === '') return fallback;
+    try {
+      const v = JSON.parse(raw);
+      if (valid(v)) return v;
+    } catch { /* ниже */ }
+    this._unreadable(key, raw);
+    return fallback;
+  }
+
   static getCustomPlaylists() {
-    let list;
-    try { list = JSON.parse(localStorage.getItem(LS.CUSTOM_PLS) || '[]'); } catch { return []; }
-    if (!Array.isArray(list)) return [];
+    const list = this._readJson(LS.CUSTOM_PLS, [], Array.isArray).filter(p => p && typeof p === 'object');
+    for (const pl of list) if (!Array.isArray(pl.tracks)) pl.tracks = [];
 
     // Самолечение: списки, заведённые до этой починки, могли получить
     // одинаковые идентификаторы. Чинится молча и один раз — человеку
@@ -169,18 +204,98 @@ export class LMSettings {
     const seen = new Set();
     let fixed = false;
     for (const pl of list) {
-      if (!pl) continue;
       if (!pl.id || seen.has(pl.id)) {
         pl.id = this._freshCustomId(seen);
         fixed = true;
       }
       seen.add(pl.id);
     }
+
+    // Одинаковые имена: центр на ПК сводит списки по имени и оставил бы
+    // только первый — второй пропал бы вместе с треками. Второй получает
+    // имя «Имя (2)» и уезжает в сводку как новый список
+    const names = new Set();
+    for (const pl of list) {
+      let name = String(pl.name ?? '').trim() || game.i18n.localize('LAZYMUSIC.NewCustomPlaylist');
+      if (names.has(normName(name))) name = this._uniqueName(name, names);
+      if (name !== pl.name) { pl.name = name; fixed = true; }
+      names.add(normName(name));
+    }
+
     if (fixed) {
       this.saveCustomPlaylists(list);
-      console.log('Lazy Music | одинаковые идентификаторы своих списков починены');
+      console.log('Lazy Music | одинаковые идентификаторы или имена своих списков починены');
     }
     return list;
+  }
+
+  /** «Имя», а занято — «Имя (2)», «Имя (3)»… */
+  static _uniqueName(name, taken) {
+    const base = String(name).trim().replace(/ \(\d+\)$/, '');
+    if (!taken.has(normName(base))) return base;
+    for (let n = 2; ; n++) {
+      const next = `${base} (${n})`;
+      if (!taken.has(normName(next))) return next;
+    }
+  }
+
+  /** Свой список с таким именем (без регистра и краевых пробелов). */
+  static findCustomByName(name) {
+    const k = normName(name);
+    return k ? this.getCustomPlaylists().find(p => normName(p.name) === k) ?? null : null;
+  }
+
+  // ── Копии перед заменой ───────────────────────────────────────────────────
+  //
+  // Перед тем как сводка, перенос с телефона или кнопка что-то удалят из своих
+  // списков, прежний вид откладывается. Пять последних; вернуть —
+  // game.modules.get('lazy-music').api.restoreBackup(0) в консоли (0 — свежая).
+
+  static backups() {
+    try { const v = JSON.parse(localStorage.getItem(LS.BACKUPS) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+  }
+
+  static backup(reason) {
+    if (this.broken) return;
+    const entry = { t: Date.now(), reason, playlists: this.getCustomPlaylists(), names: this.getTrackNames() };
+    const list = [entry, ...this.backups()].slice(0, BACKUPS_KEEP);
+    // Не влезло в хранилище — старые уходят, свежая остаётся
+    while (list.length) {
+      try { localStorage.setItem(LS.BACKUPS, JSON.stringify(list)); return; } catch { list.pop(); }
+    }
+    console.warn('Lazy Music | копия своих списков не поместилась в хранилище');
+  }
+
+  /**
+   * Возвращает пропавшее из копии: списки, которых нет, — целиком, в
+   * оставшиеся — недостающие треки, названия — недостающие. Ничего не
+   * удаляет, поэтому в сводку уходит только добавленное.
+   * @returns {{lists:number, tracks:number}|null}
+   */
+  static restoreBackup(i = 0) {
+    const b = this.backups()[i];
+    if (!b) return null;
+    const list = this.getCustomPlaylists();
+    const taken = new Set(list.map(p => p.id));
+    let lists = 0, tracks = 0;
+    for (const old of b.playlists ?? []) {
+      const here = list.find(p => normName(p.name) === normName(old.name));
+      if (!here) {
+        const id = this._freshCustomId(taken);
+        taken.add(id);
+        list.push({ ...old, id, tracks: [...(old.tracks ?? [])] });
+        lists++; tracks += old.tracks?.length ?? 0;
+        continue;
+      }
+      const ids = new Set(here.tracks.map(t => t.id));
+      for (const t of old.tracks ?? []) if (!ids.has(t.id)) { here.tracks.push(t); tracks++; }
+    }
+    this.saveCustomPlaylists(list);
+    const names = this.getTrackNames();
+    let named = false;
+    for (const [id, n] of Object.entries(b.names ?? {})) if (!names[id]) { names[id] = n; named = true; }
+    if (named) this.setTrackNames(names);
+    return { lists, tracks };
   }
 
   static saveCustomPlaylists(list) {
@@ -188,11 +303,13 @@ export class LMSettings {
     this._changed();
   }
 
+  /** Новый список; имя занято — получит «Имя (2)». */
   static createCustomPlaylist(name) {
     const list = this.getCustomPlaylists();
+    const wanted = String(name ?? '').trim() || game.i18n.localize('LAZYMUSIC.NewCustomPlaylist');
     const pl = {
       id: this._freshCustomId(new Set(list.map(p => p.id))),
-      name: name || game.i18n.localize('LAZYMUSIC.NewCustomPlaylist'),
+      name: this._uniqueName(wanted, new Set(list.map(p => normName(p.name)))),
       tracks: []
     };
     list.push(pl);
@@ -227,7 +344,7 @@ export class LMSettings {
 
   // ── Переименования треков ─────────────────────────────────────────────────
   static getTrackNames() {
-    try { return JSON.parse(localStorage.getItem(LS.TRACK_NAMES) || '{}'); } catch { return {}; }
+    return this._readJson(LS.TRACK_NAMES, {}, v => !!v && typeof v === 'object' && !Array.isArray(v));
   }
 
   static getTrackName(id) { return this.getTrackNames()[id] || null; }

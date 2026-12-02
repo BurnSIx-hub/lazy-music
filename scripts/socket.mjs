@@ -33,9 +33,13 @@ export class LMSocket {
     this._onStateRequest = onStateRequest;
     this._isLeading = isLeading;
 
-    game.socket.on(SOCKET, (data) => {
+    game.socket.on(SOCKET, (data, userId) => {
       if (!data || typeof data !== 'object') return;
-      const sender = game.users.get(data.senderId);
+      // Отправителя называет сервер Foundry вторым аргументом; поле senderId
+      // пишет сам отправитель — игрок мог бы вписать туда id Мастера
+      const senderId = typeof userId === 'string' ? userId : data.senderId;
+      data = { ...data, senderId };
+      const sender = game.users.get(senderId);
       if (!sender || sender.id === game.user.id) return;
 
       // Спросить, что играет, может любой; отвечает только Мастер

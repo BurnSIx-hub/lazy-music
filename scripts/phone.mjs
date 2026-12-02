@@ -133,9 +133,12 @@ export const LMPhone = {
     let added = 0;
     let removed = 0;
 
+    const seen = new Set();
     for (const pl of remote?.playlists ?? []) {
       const name = String(pl?.name ?? '').trim();
-      if (!name) continue;
+      // Два списка с одним именем: второй заменил бы первый — берём первый
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
 
       const keep = (pl.tracks ?? [])
         .filter(t => t?.id)
@@ -184,6 +187,7 @@ export const LMPhone = {
   // ── Запись ────────────────────────────────────────────────────────────────
 
   apply(plan) {
+    if (plan.removed) LMSettings.backup('phone');
     // Недостающие заводим через сам модуль: идентификатор должен начинаться
     // с `custom-`, иначе кнопка удаления списка его не признает
     for (const entry of plan.lists) {

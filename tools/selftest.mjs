@@ -25,6 +25,7 @@ const users = new Map([
   ['p2', { id: 'p2', name: 'Петя', isGM: false }],
 ]);
 const emitted = [];
+const settingVals = {};
 const socketHandlers = [];
 globalThis.game = {
   user: users.get('gm1'),
@@ -34,7 +35,7 @@ globalThis.game = {
   system: { id: 'dnd5e' },
   world: { title: 'Тест' },
   i18n: { localize: k => k, format: (k, d) => `${k} ${JSON.stringify(d)}` },
-  settings: { get: (ns, k) => (k === 'globalPlaylistVolume' ? 1 : null), set: async () => {}, register: () => {} },
+  settings: { get: (ns, k) => (k === 'globalPlaylistVolume' ? 1 : settingVals[k] ?? null), set: async () => {}, register: () => {} },
   socket: { on: (n, f) => socketHandlers.push(f), emit: (n, d) => emitted.push(d) },
 };
 let lastAudio = null;
@@ -307,7 +308,7 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   let asked = [];
   let leading = false;
   LMSocket.init({ onStateRequest: id => asked.push(id), isLeading: () => leading });
-  const deliver = async data => { for (const h of socketHandlers) h(data); await sleep(30); };
+  const deliver = async (data, from = data.senderId) => { for (const h of socketHandlers) h(data, from); await sleep(30); };
 
   game.user = users.get('agm');
   await deliver({ action: 'play', payload: { id: 'x' }, senderId: 'gm1' });
@@ -320,6 +321,8 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   ok(got.length === 1, 'команда от игрока не проходит');
   await deliver({ action: 'play', payload: { id: 'w' }, senderId: 'gm1' });
   ok(got.length === 2, 'игрок слышит Мастера');
+  await deliver({ action: 'play', payload: { id: 'v' }, senderId: 'gm1' }, 'p2');
+  ok(got.length === 2, 'игрок, вписавший id Мастера, не проходит');
   await deliver({ action: 'play', payload: {}, senderId: 'p1' });
   ok(got.length === 2, 'своё сообщение не исполняется');
   game.user = users.get('gm1');
@@ -381,7 +384,7 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
 // 11. Журнал через сокет: отчёт игрока доходит до Мастера, рассылка Мастера пишется
 {
   const { LMLog } = await import(ROOT + 'log.mjs');
-  const deliver = async data => { for (const h of socketHandlers) h(data); await sleep(30); };
+  const deliver = async (data, from = data.senderId) => { for (const h of socketHandlers) h(data, from); await sleep(30); };
   game.user = users.get('gm1');
   LMLog._entries = [];
   await deliver({ action: 'log', payload: { k: 'error', id: 'x1', mode: 'stream', code: 4 }, senderId: 'p1' });
@@ -412,6 +415,115 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   LMLoudness.adjust('loud', -1);
   ok(Math.abs(LMLoudness.gainDb('loud') + 12) < 1e-9 && LMLoudness.known('loud') && !LMLoudness.known('new'), 'громкость: «тише» — ещё на шаг');
   clearTimeout(LMLoudness._timer); LMLoudness._pending = null;
+}
+
+// 13. Одинаковые имена своих списков: второй переименовывается, а не теряется
+{
+  game.user = users.get('gm1');
+  save([
+    { id: 'custom-a', name: 'Бой', tracks: ['a1'].map(T) },
+    { id: 'custom-b', name: ' бой ', tracks: ['b1', 'b2'].map(T) },
+    { id: 'custom-c', name: '', tracks: [] },
+  ]);
+  const names = LMSettings.getCustomPlaylists().map(p => p.name);
+  ok(names.join('|') === 'Бой|бой (2)|LAZYMUSIC.NewCustomPlaylist', 'одноимённый список получил «(2)», пустое имя — обычное', names.join('|'));
+  ok(LMSettings.getCustomPlaylists()[1].tracks.length === 2, 'треки второго на месте');
+  ok(LMSettings.createCustomPlaylist('БОЙ').name === 'БОЙ (3)', 'новый список с занятым именем — с номером');
+  ok(LMSettings.findCustomByName(' бой (2) ')?.id === 'custom-b', 'поиск списка по имени без регистра');
+  ok(new Set(LMHub.snapshot().playlists.map(p => p.name.toLowerCase())).size === 4, 'в сводку уходят разные имена');
+}
+
+// 14. Хранилище не читается — не пусто: сырое отложено, сводка молчит
+{
+  localStorage.setItem('lazy-music-custom-playlists', '{битое');
+  ok(LMSettings.getCustomPlaylists().length === 0 && LMSettings.broken, 'битое хранилище помечено');
+  ok(localStorage.getItem('lazy-music-custom-playlists-bad') === '{битое', 'сырое отложено в -bad');
+  let calls = 0;
+  fetchImpl = async () => { calls++; throw new Error('не должно'); };
+  ok(await LMHub.sync('тест') === false && calls === 0, 'с битым хранилищем сводки нет');
+  LMSettings.broken = false;
+  localStorage.removeItem('lazy-music-custom-playlists-bad');
+}
+
+// 15. Сводка уносит много разом — спросить; «Оставить» — свестись заново с нуля
+{
+  fresh();
+  LMSettings.quietly(() => LMSettings.setTrackNames({}));
+  localStorage.setItem('lazy-music-hub-applied', '7');
+  localStorage.removeItem('lazy-music-backups');
+  let sent = null, asked = 0, answer = false;
+  const reply = lists => async (url, init) => {
+    sent = JSON.parse(init.body);
+    return { ok: true, status: 200, json: async () => ({ app: 'lazy-music', version: 2, rev: 9, library: { playlists: lists, names: {} } }) };
+  };
+  LMHub.ask = async loss => { asked++; return answer; };
+  fetchImpl = reply([]);
+  await LMHub.sync('тест');
+  ok(asked === 1 && LMSettings.getCustomPlaylists().length === 2, 'пустая библиотека с ПК — вопрос, списки на месте');
+  ok(localStorage.getItem('lazy-music-hub-applied') === '0', '«Оставить» — следующая сводка как в первый раз');
+  clearTimeout(LMHub._soon);
+  await LMHub.sync('тест');
+  ok(sent.applied === 0 && sent.library.playlists.length === 2, 'и уходят все свои списки, центр их только сложит');
+  clearTimeout(LMHub._soon);
+  answer = true;
+  await LMHub.sync('тест');
+  ok(LMSettings.getCustomPlaylists().length === 0 && LMSettings.backups().length === 1, '«Удалить» — удалено, копия отложена');
+  const r = LMSettings.restoreBackup(0);
+  ok(r?.lists === 2 && LMSettings.getCustomPlaylists().map(p => p.name).join() === 'Понравившаяся музыка,Бой', 'копия возвращает списки');
+  clearTimeout(LMHub._soon);
+  // Один трек — обычная правка, без вопроса
+  asked = 0;
+  fetchImpl = reply([
+    { name: 'Понравившаяся музыка', tracks: liked.slice(1).map(id => ({ id, title: id.toUpperCase(), artist: '', art: '' })) },
+    { name: 'Бой', tracks: battle.map(id => ({ id, title: id.toUpperCase(), artist: '', art: '' })) },
+  ]);
+  await LMHub.sync('тест');
+  ok(asked === 0 && LMSettings.getCustomPlaylists()[0].tracks.length === 4, 'один убранный трек — без вопроса');
+  // Сводка выключена в мире — к ПК не ходим
+  settingVals.hubSync = false;
+  let calls = 0;
+  fetchImpl = async () => { calls++; throw new Error('не должно'); };
+  ok(await LMHub.sync('тест') === false && calls === 0, 'выключено в мире — сводки нет');
+  delete settingVals.hubSync;
+  LMHub.ask = null;
+  clearTimeout(LMHub._soon); clearTimeout(LMHub._timer);
+}
+
+// 16. Удаление списка кнопкой — только после «да»
+{
+  const app = await mkApp();
+  let answer = false;
+  app._phoneAsk = async () => answer;
+  await app._delPlaylist('custom-b');
+  ok(LMSettings.getCustomPlaylists().length === 2, '«нет» — список остался');
+  answer = true;
+  await app._delPlaylist('custom-b');
+  ok(LMSettings.getCustomPlaylists().length === 1 && LMSettings.backups()[0].reason === 'delete', '«да» — удалён, копия отложена');
+  clearTimeout(LMHub._soon);
+}
+
+// 17. Плеер Мастера: пауза и повтор шлют поправку громкости; конец прежнего
+//     трека, пока новый качается, не листает дальше
+{
+  const app = await mkApp();
+  await play(app, 0);
+  await sleep(10);
+  const { LMLoudness } = await import(ROOT + 'loudness.mjs');
+  LMLoudness._pending = { a1: { l: -8 } };
+  emitted.length = 0;
+  app._togglePlay(); app._togglePlay();
+  const resume = emitted.filter(d => d.action === 'play').pop()?.payload;
+  ok(resume && Math.abs(resume.gain - LMLoudness.gain('a1')) < 1e-9 && resume.gain < 1, 'продолжение после паузы — с поправкой громкости', JSON.stringify(resume?.gain));
+  app.repeat = true; emitted.length = 0;
+  app._onAudioEnded();
+  ok(emitted.find(d => d.action === 'play')?.payload.gain < 1, 'повтор трека — с поправкой громкости');
+  app.repeat = false;
+  LMLoudness._pending = null; clearTimeout(LMLoudness._timer);
+  app._loadingId = 'a2';
+  const was = app.trackIdx;
+  app._onAudioEnded();
+  ok(app.trackIdx === was, 'прежний доиграл, пока новый качается, — не листаем');
+  app._loadingId = null;
 }
 
 console.log(`\nитого: ${pass} ок, ${fail} ошибок`);

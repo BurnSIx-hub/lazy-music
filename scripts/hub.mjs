@@ -33,6 +33,10 @@ const PERIOD_OFFLINE = 5 * 60_000;
 const DEBOUNCE = 2_000;
 const TIMEOUT = 5_000;
 
+/** Столько списков или треков разом — уже вопрос (как MANY_* в library.rs на ПК). */
+const MANY_LISTS = 2;
+const MANY_TRACKS = 15;
+
 const norm = n => String(n ?? '').trim().toLowerCase();
 const isYouTube = t => !t.source || t.source === 'youtube';
 
@@ -65,6 +69,69 @@ export const LMHub = {
     if (!game.user.isGM) return;
     LMSettings.onLibraryChange = () => this.soon();
     this._tick('запуск');
+  },
+
+  /**
+   * Сводить ли сейчас. Выключено в настройках мира — пробный мир не трогает
+   * настоящую библиотеку. Хранилище не читается — молчим, иначе пустое
+   * уехало бы как «всё удалено».
+   */
+  enabled() {
+    if (!game.user?.isGM || LMSettings.broken) return false;
+    return LMSettings.get('hubSync') !== false;
+  },
+
+  /**
+   * Что пропадёт, если принять сведённое: целые списки, треки из
+   * оставшихся, свои названия.
+   */
+  loss(current, next, names) {
+    const now = new Map(next.map(p => [norm(p.name), p]));
+    const lists = [];
+    let tracks = 0;
+    for (const p of current) {
+      const n = now.get(norm(p.name));
+      if (!n) { lists.push(p.name); continue; }
+      const left = new Set(n.tracks.map(t => t.id));
+      tracks += p.tracks.filter(t => !left.has(t.id)).length;
+    }
+    const nameGone = Object.keys(LMSettings.getTrackNames()).filter(id => !(id in names)).length;
+    return { lists, tracks, names: nameGone };
+  },
+
+  /**
+   * Похоже на пропажу данных, а не на правку: так 2026-11-29 пустая
+   * песочница унесла пять списков. Те же пороги, что у центра на ПК.
+   */
+  suspicious(loss, current, next) {
+    return loss.lists.length >= MANY_LISTS || loss.tracks >= MANY_TRACKS || loss.names >= MANY_TRACKS
+      || (current.some(p => p.tracks.length) && !next.length);
+  },
+
+  /** Спросить Мастера; true — удалить. Подменяется в самопроверке. */
+  ask: null,
+
+  async _ask(loss) {
+    if (this.ask) return this.ask(loss);
+    const esc = s => foundry.utils.escapeHTML(String(s ?? ''));
+    const L = k => game.i18n.localize(`LAZYMUSIC.${k}`);
+    const parts = [];
+    if (loss.lists.length) parts.push(`${game.i18n.format('LAZYMUSIC.HubLossLists', { n: loss.lists.length })}<ul>${loss.lists.map(n => `<li>${esc(n)}</li>`).join('')}</ul>`);
+    if (loss.tracks) parts.push(`<p>${game.i18n.format('LAZYMUSIC.HubLossTracks', { n: loss.tracks })}</p>`);
+    if (loss.names) parts.push(`<p>${game.i18n.format('LAZYMUSIC.HubLossNames', { n: loss.names })}</p>`);
+    const content = `<p>${L('HubLossIntro')}</p>${parts.join('')}<p>${L('HubLossChoice')}</p>`;
+    const DV = foundry.applications?.api?.DialogV2;
+    if (!DV) return false;
+    return DV.wait({
+      window: { title: L('HubLossTitle') },
+      content,
+      modal: true,
+      rejectClose: false,
+      buttons: [
+        { action: 'keep', label: L('HubLossKeep'), icon: 'fas fa-rotate-left', default: true, callback: () => false },
+        { action: 'delete', label: L('HubLossDelete'), icon: 'fas fa-trash', callback: () => true },
+      ],
+    }).then(v => v === true).catch(() => false);
   },
 
   /** Сводка и следующая по часам — через минуту или, без ответа, через пять. */
@@ -102,6 +169,7 @@ export const LMHub = {
   async sync(reason) {
     // Правка во время сводки не теряется: эта закончится — пойдёт ещё одна
     if (this.busy) { this._again = true; return false; }
+    if (!this.enabled()) return false;
     this.busy = true;
     try {
       const library = this.snapshot();
@@ -139,6 +207,31 @@ export const LMHub = {
         this.soon();
         return false;
       }
+
+      // Сведённое уносит много разом — сначала спросить. «Оставить» —
+      // сводим заново как в первый раз (applied 0): центр тогда только
+      // складывает, и пропавшее возвращается на ПК и телефон
+      const plan = this.build(data.library);
+      const current = LMSettings.getCustomPlaylists();
+      const loss = this.loss(current, plan.next, plan.names);
+      const key = JSON.stringify(loss);
+      if (this.suspicious(loss, current, plan.next) && key !== this._allowed) {
+        console.warn('Lazy Music | сводка с ПК уносит много разом — спрашиваю:', loss);
+        const yes = await this._ask(loss);
+        if (!yes) {
+          localStorage.setItem(APPLIED_KEY, '0');
+          this._allowed = null;
+          this.soon();
+          return false;
+        }
+        this._allowed = key;
+        // Пока Мастер думал, здесь могли что-то поправить — сведём ещё раз,
+        // повторно уже не спросим
+        if (JSON.stringify(this.snapshot()) !== before) { this.soon(); return false; }
+      }
+      this._allowed = null;
+      if (loss.lists.length || loss.tracks || loss.names) LMSettings.backup('hub');
+
       const change = this.apply(data.library);
       localStorage.setItem(APPLIED_KEY, String(data.rev));
       localStorage.setItem(LAST_KEY, String(Date.now()));
@@ -161,6 +254,25 @@ export const LMHub = {
    * @returns {{added:number, removed:number}|null} null — ничего не поменялось
    */
   apply(lib) {
+    const { current, next, names } = this.build(lib);
+    const sameLists = JSON.stringify(next) === JSON.stringify(current);
+    if (sameLists && sameNames(names, LMSettings.getTrackNames())) return null;
+
+    const pairs = lists => new Set(lists.flatMap(p => p.tracks.map(t => `${norm(p.name)}\u0001${t.id}`)));
+    const was = pairs(current);
+    const now = pairs(next);
+    const added = [...now].filter(x => !was.has(x)).length;
+    const removed = [...was].filter(x => !now.has(x)).length;
+
+    LMSettings.quietly(() => {
+      LMSettings.saveCustomPlaylists(next);
+      LMSettings.setTrackNames(names);
+    });
+    return { added, removed };
+  },
+
+  /** Свои списки в том виде, какими они станут после сводки. Ничего не пишет. */
+  build(lib) {
     const current = LMSettings.getCustomPlaylists();
     const byName = new Map(current.map(p => [norm(p.name), p]));
     const taken = new Set(current.map(p => p.id));
@@ -189,20 +301,7 @@ export const LMHub = {
       };
     });
 
-    const names = lib.names ?? {};
-    const sameLists = JSON.stringify(next) === JSON.stringify(current);
-    if (sameLists && sameNames(names, LMSettings.getTrackNames())) return null;
-
-    const pairs = lists => new Set(lists.flatMap(p => p.tracks.map(t => `${norm(p.name)}\u0001${t.id}`)));
-    const was = pairs(current);
-    const now = pairs(next);
-    const added = [...now].filter(x => !was.has(x)).length;
-    const removed = [...was].filter(x => !now.has(x)).length;
-
-    LMSettings.quietly(() => {
-      LMSettings.saveCustomPlaylists(next);
-      LMSettings.setTrackNames(names);
-    });
-    return { added, removed };
+    const names = lib.names && typeof lib.names === 'object' ? lib.names : {};
+    return { current, next, names };
   }
 };

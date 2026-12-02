@@ -538,9 +538,22 @@ export class LMApp extends HandlebarsApp {
     } catch (e) { ui.notifications.error(LF('YouTubeError', { error: e.message })); }
   }
 
-  _delPlaylist(id) {
-    if (id.startsWith('custom-')) LMSettings.deleteCustomPlaylist(id);
-    else LMSettings.removePlaylist(id);
+  /**
+   * Удаление — только после «да»: свой список через пару секунд исчезает
+   * и на ПК, и на телефоне. Перед удалением своего — копия (settings.mjs).
+   */
+  async _delPlaylist(id) {
+    const pl = this.playlists.find(p => p.id === id);
+    if (!pl) return;
+    const esc = (s) => foundry.utils.escapeHTML(String(s || ''));
+    const text = pl.custom
+      ? LF('DeletePlaylistCustom', { name: esc(pl.name), n: pl.trackCount })
+      : LF('DeletePlaylistYT', { name: esc(pl.name) });
+    if (!(await this._phoneAsk(L('DeletePlaylistTitle'), `<p>${text}</p>`))) return;
+    if (id.startsWith('custom-')) {
+      LMSettings.backup('delete');
+      LMSettings.deleteCustomPlaylist(id);
+    } else LMSettings.removePlaylist(id);
     this._refreshPlaylists();
     if (this.playlist?.id === id) { this.playlist = null; this.tracks = []; }
     this.render(false);
@@ -630,7 +643,9 @@ export class LMApp extends HandlebarsApp {
 
     let plId = result.pl;
     if (plId === '__new__' || result.newname) {
-      plId = LMSettings.createCustomPlaylist(result.newname).id;
+      // Вписали имя, которое уже есть, — кладём в тот список, а не
+      // заводим второй с тем же именем
+      plId = (LMSettings.findCustomByName(result.newname) ?? LMSettings.createCustomPlaylist(result.newname)).id;
     }
     if (!plId) return;
 
@@ -963,6 +978,7 @@ export class LMApp extends HandlebarsApp {
 
 
   async _playTrack(videoId) {
+    this._loadingId = null;
     // 0. Уже на диске — играем немедленно, никого не спрашивая
     const local = LMCache.get(videoId);
     if (local) {
@@ -971,6 +987,8 @@ export class LMApp extends HandlebarsApp {
       return;
     }
     const asked = performance.now();
+    // Пока качается, прежний трек доигрывает; его конец — не повод листать
+    this._loadingId = videoId;
 
     // 1. Нет — просим ретранслятор скачать. Если дольше 1.5 сек, предупреждаем
     const notify = setTimeout(() =>
@@ -997,6 +1015,7 @@ export class LMApp extends HandlebarsApp {
     }
     clearTimeout(notify);
     if (this.track?.id !== videoId) return; // пока качалось — включили другой трек
+    this._loadingId = null;
 
     this._helperAlive = answered;
 
@@ -1108,19 +1127,26 @@ export class LMApp extends HandlebarsApp {
 
   // ── События HTML5-аудио GM (зеркало _onYTState) ───────────────────────────
 
+  /** Команда «играй файл» игрокам — с поправкой громкости трека. */
+  _streamPlay(position) {
+    return {
+      ...this.track, videoId: this.track.id, streamUrl: this._relayUrl || getGMAudio().src, position,
+      title: this.track.displayTitle || this.track.title,
+      gain: LMLoudness.gain(this.track.id)
+    };
+  }
+
   _onAudioEnded() {
     if (!this.relayMode) return;
+    // Новый трек ещё качается, а старый доиграл — дальше не листаем:
+    // иначе выбранный пропустится
+    if (this._loadingId) return;
     if (this.repeat) {
       const a = getGMAudio();
       a.currentTime = 0;
       a.play().catch(() => {});
       // Перезапускаем и у игроков
-      if (this._syncEnabled() && this.track) {
-        LMSocket.emit('play', {
-          ...this.track, videoId: this.track.id, streamUrl: this._relayUrl || a.src, position: 0,
-          title: this.track.displayTitle || this.track.title
-        });
-      }
+      if (this._syncEnabled() && this.track) LMSocket.emit('play', this._streamPlay(0));
     } else {
       this._next();
     }
@@ -1145,7 +1171,7 @@ export class LMApp extends HandlebarsApp {
   }
 
   _onAudioError() {
-    if (!this.relayMode || !this.track) return;
+    if (!this.relayMode || !this.track || this._loadingId) return;
     if (this._errorHandling) return;
     const err = getGMAudio().error;
     LMLog.add('error', { id: this.track.id, mode: 'stream', code: err?.code, msg: err?.message, src: this._relayUrl });
@@ -1176,9 +1202,7 @@ export class LMApp extends HandlebarsApp {
         if (this._syncEnabled()) LMSocket.emit('pause');
       } else {
         a.play().catch(() => {});
-        if (this._syncEnabled()) {
-          LMSocket.emit('play', { ...this.track, videoId: this.track.id, streamUrl: this._relayUrl || a.src, position: this._readPosition() });
-        }
+        if (this._syncEnabled()) LMSocket.emit('play', this._streamPlay(this._readPosition()));
       }
     } else {
       const p = getYTPlayer();
@@ -1188,7 +1212,7 @@ export class LMApp extends HandlebarsApp {
       } else {
         p?.playVideo?.();
         if (this._syncEnabled()) {
-          LMSocket.emit('play', { ...this.track, videoId: this.track.id, position: this._readPosition() });
+          LMSocket.emit('play', { ...this.track, videoId: this.track.id, position: this._readPosition(), title: this.track.displayTitle || this.track.title });
         }
       }
     }
@@ -1198,6 +1222,7 @@ export class LMApp extends HandlebarsApp {
 
   _stop() {
     cancelRadio();
+    this._loadingId = null;
     getYTPlayer()?.stopVideo?.();
     if (_gmAudio) { _gmAudio.pause(); _gmAudio.removeAttribute('src'); _gmAudio.load(); }
     this.relayMode = false;
@@ -1266,6 +1291,7 @@ export class LMApp extends HandlebarsApp {
   // ── YT Events ─────────────────────────────────────────────────────────────
   _onYTState(e) {
     if (this.relayMode) return; // трек идёт через сервер — YT-плеер заглушён
+    if (e.data === 0 && this._loadingId) return; // доиграл прежний, новый ещё качается
     if (e.data === 0) { // ended
       if (this.repeat) {
         getYTPlayer()?.seekTo(0);
@@ -1559,9 +1585,17 @@ export class LMApp extends HandlebarsApp {
       }
     }
 
-    const plan = LMPhone.plan(remote, LMSettings.getCustomPlaylists());
+    let plan = LMPhone.plan(remote, LMSettings.getCustomPlaylists());
     if (LMPhone.empty(plan)) return ui.notifications.info(L('PhoneNothingNew'));
-    if (!(await this._phoneConfirm(plan))) return;
+    // Пока окно открыто, сводка с ПК могла поменять списки: считаем заново
+    // и, если уйдёт больше показанного, спрашиваем ещё раз
+    for (let shown = null; ;) {
+      if (!(await this._phoneConfirm(plan))) return;
+      shown = plan;
+      plan = LMPhone.plan(remote, LMSettings.getCustomPlaylists());
+      if (plan.removed <= shown.removed) break;
+    }
+    if (LMPhone.empty(plan)) return ui.notifications.info(L('PhoneNothingNew'));
 
     LMPhone.apply(plan);
     // Открытый список мог измениться прямо под руками — перечитываем

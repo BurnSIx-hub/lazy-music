@@ -22,6 +22,17 @@ Hooks.once('init', () => {
   }
   LMSettings.register();
   LMLoudness.register();
+  // Копии своих списков перед заменой (settings.mjs) — из консоли:
+  // game.modules.get('lazy-music').api.backups() / .restoreBackup(0)
+  const mod = game.modules.get('lazy-music');
+  if (mod) mod.api = {
+    backups: () => LMSettings.backups().map((b, i) => ({ i, when: new Date(b.t).toLocaleString(), reason: b.reason, lists: b.playlists?.length ?? 0 })),
+    restoreBackup: (i = 0) => {
+      const r = LMSettings.restoreBackup(i);
+      if (r) LMApp._instance?._afterLibraryChange();
+      return r;
+    },
+  };
 });
 
 Hooks.once('ready', () => {
@@ -100,6 +111,10 @@ function _syncVol() {
 
 // ── Синхронизация громкости — несколько независимых методов ─────────────────
 function _setupVolumeSync() {
+
+  // Метод 0: v13+ сам сообщает о смене громкости музыки (AudioHelper).
+  // updateSetting ниже — для клиентских настроек он в v14 не зовётся
+  Hooks.on('globalPlaylistVolumeChanged', v => _applyFoundryVol(v));
 
   // Метод 1: хук Foundry updateSetting
   // В v14 key может быть в разных форматах — проверяем оба

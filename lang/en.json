@@ -122,5 +122,19 @@
   "LAZYMUSIC.DownloadPlaylist": "Download playlist",
   "LAZYMUSIC.DownloadCancel": "Cancel download",
   "LAZYMUSIC.DownloadedOf": "Downloaded {n} of {all}",
-  "LAZYMUSIC.HelperDownDownload": "Lazy Music: the helper is not running — the download will start once you launch Foundry via the \"Foundry VTT (with music)\" shortcut."
+  "LAZYMUSIC.HelperDownDownload": "Lazy Music: the helper is not running — the download will start once you launch Foundry via the \"Foundry VTT (with music)\" shortcut.",
+  "LAZYMUSIC.Settings.HubSync": "Sync my playlists with Lazy Music for PC",
+  "LAZYMUSIC.Settings.HubSyncHint": "Per world. Turn it off in test worlds so they never touch the real library on your PC and phone.",
+  "LAZYMUSIC.StorageBroken": "Lazy Music: your playlists cannot be read ({key}). Syncing with the PC app is paused until reload; the raw data is kept in {key}-bad.",
+  "LAZYMUSIC.DeletePlaylistTitle": "Delete playlist",
+  "LAZYMUSIC.DeletePlaylistCustom": "Delete “{name}” ({n} tracks)? It will also disappear on your PC and phone.",
+  "LAZYMUSIC.DeletePlaylistYT": "Remove “{name}” from the list? The playlist itself stays on YouTube.",
+  "LAZYMUSIC.HubLossTitle": "Sync with the PC removes a lot",
+  "LAZYMUSIC.HubLossIntro": "Lazy Music for PC sent a library that is missing:",
+  "LAZYMUSIC.HubLossLists": "playlists: {n}",
+  "LAZYMUSIC.HubLossTracks": "tracks in the remaining playlists: {n}",
+  "LAZYMUSIC.HubLossNames": "custom track names: {n}",
+  "LAZYMUSIC.HubLossChoice": "If you did not delete them, press “Keep” — they will return to your PC and phone. “Delete” removes them here too.",
+  "LAZYMUSIC.HubLossKeep": "Keep",
+  "LAZYMUSIC.HubLossDelete": "Delete"
 }

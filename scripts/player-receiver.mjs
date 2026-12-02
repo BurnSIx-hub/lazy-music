@@ -8,7 +8,9 @@ import { LMLog } from './log.mjs';
 
 // Громкость: итоговая = foundryVol * gmVol
 let ytPlayer    = null;
-let audioEl     = null;   // HTML5 Audio — поток с нашего сервера (обход ошибки 150)
+let ytReady     = false;  // методы у YT.Player появляются только к onReady
+let ytPending   = null;   // команда, пришедшая до onReady
+let audioEl    = null;   // HTML5 Audio — поток с нашего сервера (обход ошибки 150)
 let mode        = 'yt';   // 'yt' | 'stream' — что сейчас играет
 let foundryVol  = 1.0;
 let gmVol       = 1.0;
@@ -243,21 +245,31 @@ export class PlayerReceiver {
     }
 
     const startPlay = () => {
+      // Плеер создан, но ещё не готов: его методов пока нет. Запоминаем
+      // последнюю команду — onReady исполнит её
+      if (ytPlayer && !ytReady) { ytPending = { videoId, position, autoplay }; return; }
       if (ytPlayer) {
         const method = autoplay ? 'loadVideoById' : 'cueVideoById';
         ytPlayer[method]?.({ videoId, startSeconds: Math.floor(position) });
-        ytPlayer.setVolume(_effectiveVol());
+        ytPlayer.setVolume?.(_effectiveVol());
       } else {
         ytPlayer = new YT.Player(containerId, {
           width: '1', height: '1', videoId,
           playerVars: { autoplay: autoplay ? 1 : 0, start: Math.floor(position), controls: 0, disablekb: 1, fs: 0, rel: 0 },
           events: {
             onReady: (e) => {
+              ytReady = true;
+              const want = ytPending ?? { videoId, position, autoplay };
+              ytPending = null;
               e.target.setVolume(_effectiveVol());
-              if (autoplay) e.target.playVideo();
-              else e.target.cueVideoById({ videoId, startSeconds: Math.floor(position) });
+              // Пока плеер грузился, могли прийти «стоп» или трек из файла
+              if (mode !== 'yt' || !window._lmCurrentTrack) return;
+              if (want.autoplay) {
+                if (want.videoId === videoId && want.position === position) e.target.playVideo();
+                else e.target.loadVideoById({ videoId: want.videoId, startSeconds: Math.floor(want.position) });
+              } else e.target.cueVideoById({ videoId: want.videoId, startSeconds: Math.floor(want.position) });
               window._lmYTPlayer = ytPlayer;
-              if (autoplay) PlayerReceiver._startWatchdog();
+              if (want.autoplay) PlayerReceiver._startWatchdog();
             },
             onStateChange: (e) => {
               if (e.data === 1 && mode === 'yt') _reportPlaying();
