@@ -4,7 +4,7 @@
 // --net   — ещё и настоящие запросы к YouTube через прокси каждым способом
 // --ytdlp — скачать ролик yt-dlp через прокси во временную папку
 
-import { findSni, splitRecord, STRATEGIES, ORDER, startProxy, Bypass, netError } from '../server/dpi.mjs';
+import { findSni, splitRecord, STRATEGIES, ORDER, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -71,7 +71,7 @@ for (const s of ORDER) {
   const head = dec.decode(join(await readAll(c, 300)));
   await c.write(hello);
   const up = await srv.accept();
-  const got = await readAll(up, 300);
+  const got = await readAll(up, 700);
   await up.write(enc.encode('pong'));
   const back = dec.decode(join(await readAll(c, 300)));
   const expect = join(STRATEGIES[s](hello, sni));
@@ -87,6 +87,22 @@ for (const s of ORDER) {
   await c.write(enc.encode('CONNECT example.com:25 HTTP/1.1\r\n\r\n'));
   ok(dec.decode(join(await readAll(c, 300))).startsWith('HTTP/1.1 403'), 'прокси: не 443 — отказ');
   c.close(); proxy.close();
+}
+
+// 3½. Сервер принял соединение и молчит — прокси считает его «без ответа»
+{
+  const srv = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  const proxy = startProxy('tlsrec', { connect: () => Deno.connect({ hostname: '127.0.0.1', port: srv.addr.port }) });
+  const c = await Deno.connect({ hostname: '127.0.0.1', port: proxy.port });
+  await c.write(enc.encode('CONNECT www.youtube.com:443 HTTP/1.1\r\n\r\n'));
+  await readAll(c, 200);
+  await c.write(hello);
+  const up = await srv.accept();
+  await readAll(up, 200);
+  up.close();
+  await readAll(c, 300);
+  ok(proxy.stats.empty === 1 && /не ответил/.test(proxy.stats.lastErr), 'молчащий сервер — «без ответа»', JSON.stringify({ empty: proxy.stats.empty, last: proxy.stats.lastErr }));
+  c.close(); srv.close(); proxy.close();
 }
 
 // 4. Перебор: медленные способы обрываются сторожем, удачный запоминается
@@ -125,6 +141,7 @@ for (const s of ORDER) {
   tried.length = 0; threw = null;
   try { await b.run(async url => { tried.push(url); throw new Error('Connection reset by peer'); }); } catch (e) { threw = e; }
   ok(threw && tried.length === ORDER.length && b.resting(), 'ни один не помог — обход отдыхает', `попыток ${tried.length}`);
+  ok(/соединений \d+, без ответа \d+/.test(threw?.message), 'в ошибке — что видел прокси', threw?.message);
   let rested = null;
   try { await b.run(async () => 'x'); } catch (e) { rested = e; }
   ok(rested && b.knownUrl() === null, 'пока отдыхает — не пробует и не даёт прокси радио');
@@ -135,6 +152,11 @@ for (const s of ORDER) {
 
 // 5. По желанию — настоящий YouTube через каждый способ
 if (Deno.args.includes('--net')) {
+  for (const h of ['www.youtube.com', 'rr1---sn-4g5e6nzz.googlevideo.com']) {
+    let r = null, err = '';
+    try { r = await dohA(h); } catch (e) { err = e.message; }
+    ok(r?.ips?.length > 0, `DNS через HTTPS: ${h}`, r ? `${r.via}: ${r.ips.slice(0, 2).join(', ')}` : err);
+  }
   for (const s of ORDER) {
     const proxy = startProxy(s);
     const client = Deno.createHttpClient({ proxy: { url: proxy.url } });

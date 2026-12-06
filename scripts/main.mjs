@@ -12,6 +12,7 @@ import { LMOffline }      from './offline.mjs';
 import { LMHub }          from './hub.mjs';
 import { LMLog }          from './log.mjs';
 import { LMLoudness }     from './loudness.mjs';
+import { LMDpiCheckMenu } from './dpi-check.mjs';
 
 Hooks.once('init', () => {
   console.log('Lazy Music | init');
@@ -21,6 +22,15 @@ Hooks.once('init', () => {
     Handlebars.registerHelper('eq', (a, b) => a === b);
   }
   LMSettings.register();
+  // «Проверить обход» — кнопка в настройках модуля, только Мастеру (dpi-check.mjs)
+  game.settings.registerMenu('lazy-music', 'dpiCheck', {
+    name: 'LAZYMUSIC.Settings.DpiCheck',
+    label: 'LAZYMUSIC.Settings.DpiCheckLabel',
+    hint: 'LAZYMUSIC.Settings.DpiCheckHint',
+    icon: 'fa-solid fa-stethoscope',
+    type: LMDpiCheckMenu,
+    restricted: true,
+  });
   LMLoudness.register();
   // Копии своих списков перед заменой (settings.mjs) — из консоли:
   // game.modules.get('lazy-music').api.backups() / .restoreBackup(0)

@@ -337,6 +337,47 @@ function loadBypass() {
   return dpiLoading;
 }
 
+/** Проверка обхода, если идёт: вторая просьба ждёт ту же. */
+let checking = null;
+
+/** Ролик для проверки: живёт давно и не удаляется. */
+const CHECK_VIDEO = 'dQw4w9WgXcQ';
+
+async function runDpiCheck() {
+  await ready;
+  const m = await import('./dpi.mjs');
+  if (!m.check) throw new Error('dpi.mjs старый: в нём нет проверки');
+  // Ссылка на звук — тем же yt-dlp, что качает треки, по возможности через proxy
+  const mediaUrl = async proxy => {
+    const args = ['-g', '-f', 'bestaudio[ext=m4a]/bestaudio', '--no-playlist', '--no-warnings', '--force-ipv4',
+      '--socket-timeout', '10', '--extractor-args', FAST_CLIENT];
+    const cookies = newestCookies();
+    if (cookies) args.push('--cookies', cookies);
+    if (proxy) args.push('--proxy', proxy);
+    args.push(`https://www.youtube.com/watch?v=${CHECK_VIDEO}`);
+    const out = await new Deno.Command(YTDLP, {
+      args, env: { PATH: `${BIN};${Deno.env.get('PATH') ?? ''}` },
+      stdout: 'piped', stderr: 'piped', signal: AbortSignal.timeout(45_000),
+    }).output();
+    const dec = new TextDecoder('utf-8');
+    const url = dec.decode(out.stdout).trim().split(/\s+/).find(l => l.startsWith('https://'));
+    if (!out.success || !url) throw new Error(dec.decode(out.stderr).trim().split('\n').pop() || 'yt-dlp не дал ссылку');
+    return url;
+  };
+  log('🧩 Проверка обхода началась');
+  let report = await m.check({ mediaUrl, log });
+  const cookies = cookiesAgeDays();
+  report += `\n\ncookies.txt: ${cookies === null ? 'нет' : `${cookies} дн.`}; обход в настройках: ${dpiOn ? 'включён' : 'выключен'}` +
+    `${dpiBypass?.good ? `; рабочим запомнен «${dpiBypass.good}»` : ''}${dpiBypass?.resting() ? '; сейчас отдыхает после неудач' : ''}`;
+  try {
+    const dir = `${Deno.env.get('LOCALAPPDATA')}\\lazy-music`;
+    Deno.mkdirSync(dir, { recursive: true });
+    Deno.writeTextFileSync(`${dir}\\dpi-check.txt`, report);
+  } catch {}
+  log('🧩 Проверка обхода закончилась, отчёт — dpi-check.txt');
+  return report;
+}
+
 const BOT_PAUSE_MS = 60_000;
 let botUntil = 0;
 const botPaused = () => Date.now() < botUntil;
@@ -798,6 +839,17 @@ async function handler(req) {
       return json({ opened: true }, 200, origin);
     } catch (e) {
       return json({ opened: false, error: String(e.message ?? e) }, 500, origin);
+    }
+  }
+
+  // Проверка обхода (с 2.18.1): что именно не даёт качать — текстом
+  if (u.pathname === '/api/dpi/check') {
+    if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, origin);
+    try {
+      checking ??= runDpiCheck().finally(() => { checking = null; });
+      return json({ report: await checking }, 200, origin);
+    } catch (e) {
+      return json({ error: String(e.message ?? e) }, 500, origin);
     }
   }
 
