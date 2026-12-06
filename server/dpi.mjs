@@ -250,6 +250,9 @@ function cutMark(data, points, marks) {
  * сокета (способы из RAW).
  */
 export const STRATEGIES = {
+  // Под именем Google (см. «Под именем Google» ниже): ClientHello не режется,
+  // соединение с Google помощник открывает сам. Прочие сайты — простой трубой
+  'front': b => [b],
   // ByeDPI «-o1 -s1+s»: первый байт со срочным байтом, имя разрезано после
   // первой буквы
   'oob+split': (b, sni) => cutMark(b, [1, sni.start + 1], { 0: oob }),
@@ -413,6 +416,100 @@ export function rawRoute(log = () => {}) {
 /** Забыть выбранный путь — следующий раз проверить заново (сеть могла смениться). */
 export function forgetRoute() { routeP = null; }
 
+// ── Под именем Google (с 2.18.4) ─────────────────────────────────────────────
+//
+// Отчёт друга из России: TLS с именем www.youtube.com до адреса YouTube
+// режется, а с именем www.google.com до того же адреса проходит. Серверы
+// Google (и www.youtube.com, и кэши звука *.googlevideo.com) принимают
+// соединение под любым именем, а нужный сайт выбирают по заголовку Host.
+// Способ front: соединение с Google идёт под именем www.google.com, имени
+// YouTube в нём нет вовсе — его не спасает никакая сборка пакетов фильтром.
+// Сертификат сервера при этом проверяется по-настоящему: цепочка — как
+// обычно, имя — по настоящему адресу (node:tls, checkServerIdentity).
+//
+// yt-dlp сам шифрует свой запрос, поэтому его TLS снимаем у себя: местный
+// TLS-сервер на 127.0.0.1 с сертификатом ниже. Ключ открыт нарочно — он
+// годится только для звена yt-dlp → помощник на этом же компьютере, а
+// yt-dlp на этом звене сертификат не проверяет (--no-check-certificates,
+// helper.mjs). Соединение помощника с Google проверяется, как сказано выше.
+
+import tls from 'node:tls';
+
+const FRONT_SNI = 'www.google.com';
+/** Сайты Google, которые принимают соединение под чужим именем. */
+const FRONT_HOSTS = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|google\.com|ytimg\.com|googleapis\.com|ggpht\.com|gstatic\.com)$/i;
+
+/** Сертификат местного звена (самоподписанный, до 2126 года, имена Google и YouTube). */
+export const LOCAL_CERT = `-----BEGIN CERTIFICATE-----
+MIICZjCCAgygAwIBAgIUWq8HGwS7CM9Em7UxcQ+G2AhlP4QwCgYIKoZIzj0EAwIw
+IjEgMB4GA1UEAwwXTGF6eSBNdXNpYyBsb2NhbCBieXBhc3MwIBcNMjYxMjA2MDQz
+NTE1WhgPMjEyNjExMTIwNDM1MTVaMCIxIDAeBgNVBAMMF0xhenkgTXVzaWMgbG9j
+YWwgYnlwYXNzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUd13dwtN//Tdxd2X
+pfvpjpxzrQUJBcin/h/QuxuLsM3el09GMWE18bdfCxyCGm3sUTFW5LBTzlTbxYMQ
+l9IJOaOCARwwggEYMB0GA1UdDgQWBBQuQyC8R/BIo4jR+Assc/JlLEsh7DAfBgNV
+HSMEGDAWgBQuQyC8R/BIo4jR+Assc/JlLEsh7DCBxwYDVR0RBIG/MIG8ggt5b3V0
+dWJlLmNvbYINKi55b3V0dWJlLmNvbYIRKi5nb29nbGV2aWRlby5jb22CCmdvb2ds
+ZS5jb22CDCouZ29vZ2xlLmNvbYILKi55dGltZy5jb22CECouZ29vZ2xlYXBpcy5j
+b22CCyouZ2dwaHQuY29tgg0qLmdzdGF0aWMuY29tghR5b3V0dWJlLW5vY29va2ll
+LmNvbYIWKi55b3V0dWJlLW5vY29va2llLmNvbYIIeW91dHUuYmUwDAYDVR0TAQH/
+BAIwADAKBggqhkjOPQQDAgNIADBFAiEAnKW+Wzjl2xiL+aM72aPtkKZZ6FZ+MGlM
+d+PfvocovNoCIHW4OZbMI6LZFArLA0iIJ0oEuV/zyR1IH7rrWHiDHndm
+-----END CERTIFICATE-----
+`;
+const LOCAL_KEY = ['-----BEGIN PRIVATE KEY-----',
+  'MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/Xte5UbvbfqsFY+L',
+  'MNMdk+vd/J/1G8+9JBrev9sptGGhRANCAARR3Xd3C03/9N3F3Zel++mOnHOtBQkF',
+  'yKf+H9C7G4uwzd6XT0YxYTXxt18LHIIabexRMVbksFPOVNvFgxCX0gk5',
+  '-----END PRIVATE KEY-----', ''].join('\n');
+
+/** Адреса прокси способа front: yt-dlp через них — с --no-check-certificates. */
+const mitmUrls = new Set();
+export const mitm = url => !!url && mitmUrls.has(url);
+
+/** TLS к ip:443 под именем FRONT_SNI; сертификат сверяется с host. → node-сокет. */
+export function frontConnect(host, ip, ms) {
+  return new Promise((res, rej) => {
+    const s = tls.connect({
+      host: ip, port: 443, servername: FRONT_SNI, ALPNProtocols: ['http/1.1'],
+      // Сертификат на настоящий адрес (кэши звука: *.googlevideo.com) или на
+      // имя, которым представились (www.youtube.com отдаёт сертификат
+      // www.google.com) — и то и другое доказывает, что на том конце Google
+      checkServerIdentity: (_name, cert) => tls.checkServerIdentity(host, cert) && tls.checkServerIdentity(FRONT_SNI, cert),
+    });
+    const t = setTimeout(() => { s.destroy(); rej(new Error(`нет ответа от ${host} под именем ${FRONT_SNI} за ${ms / 1000} с`)); }, ms);
+    s.once('secureConnect', () => { clearTimeout(t); res(s); });
+    s.once('error', e => { clearTimeout(t); rej(e); });
+  });
+}
+
+/** Node-сокет в виде read/write/close, как у Deno.Conn (для pump и writeAll). */
+function nodeConn(s) {
+  let chunk = null, off = 0, done = false, wake = null;
+  const poke = () => { const w = wake; wake = null; w?.(); };
+  s.on('data', d => { chunk = d; off = 0; s.pause(); poke(); });
+  for (const ev of ['end', 'close', 'error']) s.on(ev, () => { done = true; poke(); });
+  return {
+    async read(buf) {
+      while (!chunk) {
+        if (done) return null;
+        await new Promise(r => (wake = r));
+      }
+      const n = Math.min(buf.length, chunk.length - off);
+      buf.set(chunk.subarray(off, off + n));
+      off += n;
+      if (off >= chunk.length) { chunk = null; s.resume(); }
+      return n;
+    },
+    write(data) {
+      return new Promise((res, rej) => {
+        if (s.destroyed) return rej(new Error('соединение закрыто'));
+        s.write(Uint8Array.from(data), e => (e ? rej(e) : res(data.length)));
+      });
+    },
+    close() { try { s.destroy(); } catch {} },
+  };
+}
+
 // ── Прокси ───────────────────────────────────────────────────────────────────
 
 async function readHead(conn, limit = 8192) {
@@ -532,6 +629,24 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
   const stats = { down: 0, conns: 0, empty: 0, mute: 0, errors: 0, lastErr: '', hosts: new Set() };
   const fail = (host, e) => { stats.errors++; stats.lastErr = `${host}: ${e?.message ?? e}`; };
   const open = new Set();
+  const front = strategy === 'front';
+  if (front) mitmUrls.add(`http://127.0.0.1:${listener.addr.port}`);
+  // Местный TLS-сервер для front: соединения к нему ждут по своему порту
+  let mitmL = null;
+  const waiting = new Map();
+  function mitmListener() {
+    if (mitmL) return mitmL;
+    mitmL = Deno.listenTls({ hostname: '127.0.0.1', port: 0, cert: LOCAL_CERT, key: LOCAL_KEY });
+    (async () => {
+      try {
+        for await (const c of mitmL) {
+          const res = waiting.get(c.remoteAddr.port);
+          if (res) { waiting.delete(c.remoteAddr.port); res(c); } else try { c.close(); } catch {}
+        }
+      } catch {}
+    })();
+    return mitmL;
+  }
 
   async function serve(client) {
     let upstream = null, host = '?', got = 0, piped = false;
@@ -545,9 +660,11 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       }
       host = m[1];
       stats.hosts.add(host);
+      const fronted = front && !connect && FRONT_HOSTS.test(host);
       try {
         // connect(host, raw) — подмена для самопроверки (tools/dpi-selftest.mjs)
-        if (connect) upstream = await connect(host, raw);
+        if (fronted) upstream = nodeConn(await frontConnect(host, await resolve4(host), connectMs));
+        else if (connect) upstream = await connect(host, raw);
         else if (raw || (rawOk() && (await rawRoute(log)).bind)) {
           // свой сокет: для OOB и TTL, а при перехвате на компьютере — для всех способов, через настоящий адаптер
           upstream = await RawConn.connect(await resolve4(host), 443, { ms: connectMs, bind: (await rawRoute(log)).bind });
@@ -562,6 +679,40 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       try { upstream.setNoDelay?.(true); } catch {}
       stats.conns++;
       await writeAll(client, enc.encode('HTTP/1.1 200 Connection Established\r\n\r\n'));
+
+      const pump = async (from, to, count) => {
+        const buf = new Uint8Array(65536);
+        for (;;) {
+          const n = await from.read(buf);
+          if (n === null) return;
+          if (count) { if (!got) stats.mute--; got += n; stats.down += n; }
+          await writeAll(to, buf.subarray(0, n));
+        }
+      };
+
+      if (fronted) {
+        // TLS клиента (yt-dlp) снимаем у себя: туннель клиента — в местный
+        // TLS-сервер, его расшифрованный поток — в соединение с Google
+        const L = mitmListener();
+        const inner = await Deno.connect({ hostname: '127.0.0.1', port: L.addr.port });
+        open.add(inner);
+        const plainP = new Promise(res => waiting.set(inner.localAddr.port, res));
+        if (req.rest.length) await writeAll(inner, req.rest);
+        const r1 = pump(client, inner, false).catch(() => {});
+        const r2 = pump(inner, client, false).catch(() => {});
+        const plain = await withTimeout(plainP, connectMs, 'клиент не начал TLS');
+        open.add(plain);
+        piped = true;
+        stats.mute++;
+        const up = pump(plain, upstream, false).catch(() => {});
+        const down = pump(upstream, plain, true).catch(e => fail(host, e));
+        try {
+          await Promise.race([up, down, r1, r2]);
+        } finally {
+          for (const c of [inner, plain]) { open.delete(c); try { c.close(); } catch {} }
+        }
+        return;
+      }
 
       // Первый пакет клиента — ClientHello: его и режем
       let hello = req.rest;
@@ -585,15 +736,6 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       // Дальше — просто труба в обе стороны (одна и та же для Deno.Conn и RawConn)
       piped = true;
       stats.mute++;
-      const pump = async (from, to, count) => {
-        const buf = new Uint8Array(65536);
-        for (;;) {
-          const n = await from.read(buf);
-          if (n === null) return;
-          if (count) { if (!got) stats.mute--; got += n; stats.down += n; }
-          await writeAll(to, buf.subarray(0, n));
-        }
-      };
       const up = pump(client, upstream, false).catch(() => {});
       const down = pump(upstream, client, true).catch(e => fail(host, e));
       await Promise.race([up, down]);
@@ -620,6 +762,8 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
     stats,
     close() {
       try { listener.close(); } catch {}
+      try { mitmL?.close(); } catch {}
+      mitmUrls.delete(`http://127.0.0.1:${port}`);
       for (const c of open) try { c.close(); } catch {}
       open.clear();
     },
@@ -853,16 +997,22 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000, page
   out(`Где рвётся напрямую (www.youtube.com, адрес ${ip}):`);
   const tcp = await tcpProbe(ip, pageMs);
   out(`  TCP-соединение: ${tcp.ok ? `есть, ${tcp.ms} мс` : tcp.err}`);
-  let ytTls = null, ggTls = null;
+  // Сначала Google, потом YouTube: после попытки с именем YouTube фильтр,
+  // бывает, на время режет к этому адресу всё — и Google показался бы закрытым
+  let ytTls = null, ggTls = null, gg0 = null;
   if (tcp.ok) {
+    const gip = await resolve4('www.google.com');
+    gg0 = await tlsProbe(gip, 'www.google.com', pageMs);
+    out(`  TLS с www.google.com (его адрес ${gip}): ${gg0.ok ? `есть, ${gg0.ms} мс` : gg0.err}`);
+    ggTls = await tlsProbe(ip, 'www.google.com', pageMs);
+    out(`  TLS с именем www.google.com на адрес YouTube: ${ggTls.ok ? `есть, ${ggTls.ms} мс` : ggTls.err}`);
     ytTls = await tlsProbe(ip, 'www.youtube.com', pageMs);
     out(`  TLS с именем www.youtube.com: ${ytTls.ok ? `есть, ${ytTls.ms} мс` : ytTls.err}`);
-    ggTls = await tlsProbe(ip, 'www.google.com', pageMs);
-    out(`  TLS с именем www.google.com на тот же адрес: ${ggTls.ok ? `есть, ${ggTls.ms} мс` : ggTls.err}`);
   }
   const where = !tcp.ok ? 'адрес закрыт целиком (блокировка по IP) — нарезка имени тут не поможет'
-    : !ytTls.ok && ggTls.ok ? 'фильтр смотрит на имя сервера (SNI) — против этого и работают способы обхода'
-    : !ytTls.ok ? 'к этому адресу не проходит никакой TLS — фильтр режет не только по имени'
+    : !ytTls.ok && ggTls.ok ? 'фильтр смотрит на имя сервера (SNI) — тут должен помочь способ «front» (под именем Google)'
+    : !gg0.ok ? 'не проходит TLS даже к www.google.com — режется всё к Google. Если Google в браузере без VPN открывается, повторите проверку минут через 15, ничего не запуская: фильтр мог на время закрыть адреса после попыток к YouTube'
+    : !ytTls.ok ? 'к адресу YouTube не проходит никакой TLS, а к Google проходит — фильтр режет по адресу, а не по имени'
     : 'напрямую рукопожатие проходит';
   out(`  → ${where}`);
   out(`Свой сокет Windows (способы с OOB и TTL): ${rawOk() ? 'есть' : 'нет — эти способы пропущены'}`);
@@ -909,7 +1059,7 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000, page
   const paths = [{ name: 'напрямую', client: undefined, proxy: null }];
   for (const s of ORDER) {
     const p = startProxy(s, { log });
-    paths.push({ name: `способ «${s}»`, client: Deno.createHttpClient({ proxy: { url: p.url } }), proxy: p });
+    paths.push({ name: `способ «${s}»`, client: Deno.createHttpClient({ proxy: { url: p.url }, ...(mitm(p.url) ? { caCerts: [LOCAL_CERT] } : {}) }), proxy: p });
   }
   out('');
   out('youtube.com (короткий ответ):');

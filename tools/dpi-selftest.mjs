@@ -4,7 +4,7 @@
 // --net   — ещё и настоящие запросы к YouTube через прокси каждым способом
 // --ytdlp — скачать ролик yt-dlp через прокси во временную папку
 
-import { findSni, splitRecord, STRATEGIES, ORDER, RAW, RawConn, rawOk, tcpProbe, tlsProbe, probePath, captureHello, physAddrs, rawRoute, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
+import { findSni, splitRecord, STRATEGIES, ORDER, RAW, RawConn, rawOk, tcpProbe, tlsProbe, probePath, captureHello, physAddrs, rawRoute, frontConnect, LOCAL_CERT, mitm, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -60,7 +60,7 @@ for (const s of ORDER) {
   const piecesWithName = pieces.filter(p => dec.decode(p, { stream: false }).includes(name)).length;
   const recs = []; { let p = 0; while (p + 5 <= all.length) { const len = (all[p + 3] << 8) | all[p + 4]; recs.push(all.subarray(p + 5, p + 5 + len)); p += 5 + len; } }
   const recWithName = recs.filter(r => dec.decode(r).includes(name)).length;
-  const hidden = s.startsWith('tlsrec') ? recWithName === 0 : piecesWithName === 0 || s === 'split-1';
+  const hidden = s.startsWith('tlsrec') ? recWithName === 0 : piecesWithName === 0 || s === 'split-1' || s === 'front';
   ok(same && hidden, `способ «${s}»: рукопожатие то же, имя разрезано`, `записей ${n}, кусков ${pieces.length}`);
 }
 
@@ -92,7 +92,7 @@ for (const s of ORDER) {
 }
 
 // 3¼. Свой сокет Windows: способы с OOB и TTL есть и стоят первыми
-ok(rawOk() && ORDER.slice(0, RAW.size).every(s => RAW.has(s)), 'свой сокет есть, его способы — первыми', ORDER.join(', '));
+ok(rawOk() && ORDER[0] === 'front' && ORDER.slice(1, 1 + RAW.size).every(s => RAW.has(s)), 'свой сокет есть, его способы — сразу за front', ORDER.join(', '));
 {
   const srv = Deno.listen({ hostname: '127.0.0.1', port: 0 });
   const c = await RawConn.connect('127.0.0.1', srv.addr.port);
@@ -207,7 +207,7 @@ if (Deno.args.includes('--net')) {
   }
   for (const s of ORDER) {
     const proxy = startProxy(s);
-    const client = Deno.createHttpClient({ proxy: { url: proxy.url } });
+    const client = Deno.createHttpClient({ proxy: { url: proxy.url }, ...(mitm(proxy.url) ? { caCerts: [LOCAL_CERT] } : {}) });
     let status = 0, err = '';
     const t0 = performance.now();
     try {
@@ -246,6 +246,28 @@ if (Deno.args.includes('--net')) {
   ok(route.bind === null, 'без перехвата обход идёт обычным путём', route.why);
 }
 
+// 5¾. По желанию — способ front: под именем Google, сертификат проверяется
+if (Deno.args.includes('--net')) {
+  const p = startProxy('front');
+  ok(mitm(p.url), 'front: адрес прокси помечен для --no-check-certificates');
+  const client = Deno.createHttpClient({ proxy: { url: p.url }, caCerts: [LOCAL_CERT] });
+  let st = 0, err = '';
+  try { const r = await fetch('https://www.youtube.com/generate_204', { client, signal: AbortSignal.timeout(15000) }); st = r.status; await r.body?.cancel(); } catch (e) { err = e.message; }
+  ok(st === 204 && p.stats.conns === 1, 'front: YouTube отвечает под именем Google', st || err);
+  client.close(); p.close();
+  ok(!mitm(p.url), 'front: после закрытия пометка снята');
+  // Чужой сервер с настоящим сертификатом на своё имя (1.1.1.1 отдаёт свой на любое имя) — должен быть отвергнут
+  const other = '1.1.1.1';
+  let bad = null;
+  try { const sock = await frontConnect('www.youtube.com', other, 8000); sock.destroy(); } catch (e) { bad = e; }
+  ok(bad, 'front: чужой сервер отвергнут (сертификат не Google)', String(bad?.message ?? 'ПРИНЯТ').slice(0, 120));
+  const yip = (await dohA('www.youtube.com')).ips[0];
+  let good = null, gErr = '';
+  try { good = await frontConnect('www.youtube.com', yip, 8000); } catch (e) { gErr = e.message; }
+  ok(good, 'front: настоящий Google принят', gErr);
+  good?.destroy();
+}
+
 // 6. По желанию — yt-dlp качает ролик через прокси
 const yi = Deno.args.indexOf('--ytdlp');
 if (yi >= 0) {
@@ -255,7 +277,7 @@ if (yi >= 0) {
   const proxy = startProxy(ORDER[0]);
   const t0 = performance.now();
   const out = await new Deno.Command(`${bin}yt-dlp.exe`, {
-    args: ['-f', 'bestaudio[ext=m4a]/bestaudio', '--no-playlist', '-q', '--no-warnings', '--force-ipv4', '--proxy', proxy.url,
+    args: ['-f', 'bestaudio[ext=m4a]/bestaudio', '--no-playlist', '-q', '--no-warnings', '--force-ipv4', '--proxy', proxy.url, ...(mitm(proxy.url) ? ['--no-check-certificates'] : []),
       '--extractor-args', 'youtube:player_client=visionos', '-o', `${dir}/%(id)s.%(ext)s`, `https://www.youtube.com/watch?v=${id}`],
     env: { PATH: `${bin};${Deno.env.get('PATH') ?? ''}` }, stdout: 'piped', stderr: 'piped',
   }).output();

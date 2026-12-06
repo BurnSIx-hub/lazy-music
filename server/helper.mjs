@@ -353,7 +353,7 @@ async function runDpiCheck() {
       '--socket-timeout', '10', '--extractor-args', FAST_CLIENT];
     const cookies = newestCookies();
     if (cookies) args.push('--cookies', cookies);
-    if (proxy) args.push('--proxy', proxy);
+    if (proxy) args.push('--proxy', proxy, ...(m.mitm?.(proxy) ? ['--no-check-certificates'] : []));
     args.push(`https://www.youtube.com/watch?v=${CHECK_VIDEO}`);
     const out = await new Deno.Command(YTDLP, {
       args, env: { PATH: `${BIN};${Deno.env.get('PATH') ?? ''}` },
@@ -529,7 +529,8 @@ async function ytdlp(id, fast, net = null) {
   if (fast) args.push('--extractor-args', FAST_CLIENT);
   const cookies = newestCookies();
   if (cookies) args.push('--cookies', cookies);
-  if (net?.proxy) args.push('--proxy', net.proxy);
+  // Способ «под именем Google» снимает TLS yt-dlp у себя (dpi.mjs, front)
+  if (net?.proxy) args.push('--proxy', net.proxy, ...(dpiMod?.mitm?.(net.proxy) ? ['--no-check-certificates'] : []));
   args.push(`https://www.youtube.com/watch?v=${id}`);
 
   log(`⏬ Качаю с YouTube: ${id}${cookies ? '' : ' (без cookies!)'}${net?.proxy ? ' — через обход' : ''}`);
@@ -600,7 +601,7 @@ async function probe(urls, perUrl) {
   if (cookies) args.push('--cookies', cookies);
   // Обход — только уже найденным способом: перебирать его ради ленты радио долго
   const viaBypass = dpiOn ? dpiBypass?.knownUrl() : null;
-  if (viaBypass) args.push('--proxy', viaBypass);
+  if (viaBypass) args.push('--proxy', viaBypass, ...(dpiMod?.mitm?.(viaBypass) ? ['--no-check-certificates'] : []));
   args.push(...urls);
   const out = await new Deno.Command(YTDLP, {
     args,
