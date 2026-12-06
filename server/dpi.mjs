@@ -127,6 +127,7 @@ function winsock() {
       getsockopt: { parameters: [S, 'i32', 'i32', 'buffer', 'buffer'], result: 'i32' },
       shutdown: { parameters: [S, 'i32'], result: 'i32' },
       closesocket: { parameters: [S], result: 'i32' },
+      bind: { parameters: [S, 'buffer', 'i32'], result: 'i32' },
     });
     lib.symbols.WSAStartup(0x0202, new Uint8Array(512));
     ws = lib.symbols;
@@ -140,23 +141,36 @@ export const rawOk = () => !!winsock();
 
 const IPPROTO_IP = 0, IP_TTL = 4, IPPROTO_TCP = 6, TCP_NODELAY = 1, MSG_OOB = 1;
 
+/** sockaddr_in для ip:port; null — не адрес IPv4. */
+function sockaddr(ip, port) {
+  const parts = String(ip).split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !(n >= 0 && n <= 255))) return null;
+  const a = new Uint8Array(16);
+  a[0] = 2;
+  a[2] = port >> 8; a[3] = port & 0xff;
+  a.set(parts, 4);
+  return a;
+}
+
 /** TCP-соединение на своём сокете: read/write как у Deno.Conn плюс OOB и TTL. */
 export class RawConn {
   constructor(s) { this.s = s; this.closed = false; this.ttl = 128; }
 
   /** Соединяется с ip:port (только IPv4); ms — тайм-аут соединения. */
-  static async connect(ip, port, { ms = 10_000 } = {}) {
+  static async connect(ip, port, { ms = 10_000, bind = null } = {}) {
     const w = winsock();
     if (!w) throw new Error('свой сокет недоступен');
     const s = w.socket(2, 1, IPPROTO_TCP);        // AF_INET, SOCK_STREAM
     if (BigInt(s) === 0xFFFFFFFFFFFFFFFFn) throw new Error('не удалось создать сокет');   // INVALID_SOCKET
     const c = new RawConn(s);
-    const addr = new Uint8Array(16);              // sockaddr_in
-    addr[0] = 2;
-    addr[2] = port >> 8; addr[3] = port & 0xff;
-    const parts = ip.split('.').map(Number);
-    if (parts.length !== 4 || parts.some(n => !(n >= 0 && n <= 255))) { c.close(); throw new Error(`не адрес IPv4: ${ip}`); }
-    addr.set(parts, 4);
+    const addr = sockaddr(ip, port);
+    if (!addr) { c.close(); throw new Error(`не адрес IPv4: ${ip}`); }
+    // bind — свой адрес настоящего адаптера: Windows шлёт такие пакеты только
+    // через адаптер с этим адресом (strong host), то есть мимо VPN-адаптера
+    if (bind) {
+      const local = sockaddr(bind, 0);
+      if (!local || w.bind(s, local, 16) !== 0) { c.close(); throw new Error(`не удалось привязаться к адресу ${bind}`); }
+    }
     // closesocket из основного потока прерывает зависший connect
     const timer = setTimeout(() => c.close(), ms);
     const t0 = performance.now();
@@ -282,6 +296,122 @@ export const RAW = new Set(['oob+split', 'disorder', 'oob+tlsrec', 'disorder-1']
 export const ORDER = Object.keys(STRATEGIES).filter(s => !RAW.has(s) || rawOk());
 /** Разрезы от начала имени для multisplit. */
 const MULTI = [1, 3, 6, 9, 12, 15, 20, 30];
+
+// ── Перехват на этом компьютере (с 2.18.3) ───────────────────────────────────
+//
+// VPN в режиме TUN (Happ, Hiddify, v2rayN, sing-box, Clash) часто пускает
+// «исключённые» программы не мимо себя, а через свой TCP-стек с выходом
+// напрямую; так же делают антивирусы с проверкой трафика. Такая программа
+// принимает соединение сама и открывает новое: склеивает нарезку, шлёт
+// пакеты со своим TTL и вставляет срочный байт в поток — у друга в России
+// сервер Google отвечал на OOB алертом ProtocolVersion, а в Испании нет.
+// Распознаём это на www.google.com (его фильтр не трогает):
+//   TTL=1 — настоящий пакет умирает на первом роутере и уходит перепосылкой,
+//           ответ опаздывает на ~0,3 с; пришёл без опоздания — его переслал
+//           кто-то на этом компьютере;
+//   OOB   — сервер выкинул срочный байт и ответил рукопожатием (0x16);
+//           алерт (0x15) — байт доехал до сервера.
+// Если так, пробуем привязать сокет к адресу настоящего адаптера: такие
+// пакеты Windows шлёт только через него, мимо VPN-адаптера.
+
+/** ClientHello, каким его шлёт Deno серверу name (ловим на 127.0.0.1). */
+export async function captureHello(name) {
+  const cap = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  const tls = Deno.connect({ hostname: '127.0.0.1', port: cap.addr.port })
+    .then(c => Deno.startTls(c, { hostname: name }))
+    .then(t => t.handshake().finally(() => { try { t.close(); } catch {} }))
+    .catch(() => {});
+  try {
+    const c = await withTimeout(cap.accept(), 3000, 'ClientHello не пойман');
+    const buf = new Uint8Array(16384);
+    const n = await c.read(buf);
+    const hello = await readHello(c, buf.slice(0, n ?? 0));
+    c.close();
+    return hello;
+  } finally {
+    cap.close();
+    await Promise.race([tls, sleep(500)]);
+  }
+}
+
+/** Одна проба своим сокетом: hello обычным путём, с TTL=1 или с OOB. → { ok, ms, first, err } */
+async function rawProbe(ip, hello, mode, bind, ms = 3000) {
+  let c = null;
+  try {
+    c = await RawConn.connect(ip, 443, { ms, bind });
+    const t0 = performance.now();
+    if (mode === 'ttl') await c.sendTtl(hello, 1, 5);
+    else if (mode === 'oob') { c.sendOob(hello.subarray(0, 1)); await c.write(hello.subarray(1)); }
+    else await c.write(hello);
+    const timer = setTimeout(() => c.close(), ms);
+    const buf = new Uint8Array(4096);
+    const n = await c.read(buf);
+    clearTimeout(timer);
+    return n ? { ok: true, ms: Math.round(performance.now() - t0), first: buf[0] } : { ok: false, err: `нет ответа за ${ms / 1000} с` };
+  } catch (e) {
+    return { ok: false, err: String(e?.message ?? e) };
+  } finally {
+    c?.close();
+  }
+}
+
+/**
+ * Проверяет путь своим сокетом (bind — адрес адаптера или null).
+ * → { ok, ttl, oob, plain, ttlR, oobR }: ttl — TTL соблюдается, oob — срочный
+ *   байт сервер выкинул; ok — оба приёма доходят как задуманы.
+ */
+export async function probePath(ip, hello, bind = null) {
+  const plain = await rawProbe(ip, hello, 'plain', bind);
+  if (!plain.ok) return { ok: false, plain };
+  const ttlR = await rawProbe(ip, hello, 'ttl', bind);
+  const oobR = await rawProbe(ip, hello, 'oob', bind);
+  // перепосылка в Windows — не раньше ~200 мс; без опоздания — пакет переслал кто-то на этом компьютере
+  const ttl = ttlR.ok && ttlR.ms - plain.ms > 150;
+  const oob = oobR.ok && oobR.first === 0x16;
+  return { ok: ttl && oob, ttl, oob, plain, ttlR, oobR };
+}
+
+/** Адреса настоящих адаптеров (не VPN, не петля, не APIPA), домашние сети первыми. */
+export function physAddrs() {
+  let list = [];
+  try { list = Deno.networkInterfaces(); } catch {}
+  const seen = new Set();
+  return list
+    .filter(i => i.family === 'IPv4' && !/^(127\.|169\.254\.|198\.1[89]\.|172\.19\.)/.test(i.address) && !VPN_IFACE.test(i.name))
+    .filter(i => !seen.has(i.address) && seen.add(i.address))
+    .sort((a, b) => Number(/^(192\.168|10\.)/.test(b.address)) - Number(/^(192\.168|10\.)/.test(a.address)))
+    .map(i => ({ name: i.name, address: i.address }));
+}
+
+let routeP = null;
+/**
+ * Каким путём слать свой сокет: { bind, name, why }. bind null — обычным.
+ * Узнаётся один раз (около секунды) и помнится до forgetRoute().
+ */
+export function rawRoute(log = () => {}) {
+  if (!rawOk()) return Promise.resolve({ bind: null, why: 'своего сокета нет' });
+  return routeP ??= (async () => {
+    try {
+      const ip = await resolve4('www.google.com');
+      const hello = await captureHello('www.google.com');
+      const def = await probePath(ip, hello);
+      if (def.ok || !def.plain?.ok) return { bind: null, why: def.ok ? 'напрямую приёмы доходят' : 'проба не удалась' };
+      for (const a of physAddrs()) {
+        const r = await probePath(ip, hello, a.address);
+        if (r.ok) {
+          log(`🧩 обход: соединения пересобирает программа на этом компьютере (VPN или антивирус) — шлю через адаптер «${a.name}» (${a.address})`);
+          return { bind: a.address, name: a.name, why: 'перехват на компьютере, адаптер его обходит' };
+        }
+      }
+      log('🧩 обход: соединения пересобирает кто-то по пути (TTL или срочный байт не доходят как надо), обойти через адаптер не вышло');
+      return { bind: null, why: 'перехват, адаптер не помог' };
+    } catch (e) {
+      return { bind: null, why: `проба не удалась: ${e?.message ?? e}` };
+    }
+  })();
+}
+/** Забыть выбранный путь — следующий раз проверить заново (сеть могла смениться). */
+export function forgetRoute() { routeP = null; }
 
 // ── Прокси ───────────────────────────────────────────────────────────────────
 
@@ -418,8 +548,10 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       try {
         // connect(host, raw) — подмена для самопроверки (tools/dpi-selftest.mjs)
         if (connect) upstream = await connect(host, raw);
-        else if (raw) upstream = await RawConn.connect(await resolve4(host), 443, { ms: connectMs });
-        else upstream = await withTimeout(Deno.connect({ hostname: await resolve4(host), port: 443 }), connectMs, `нет TCP-соединения с ${host} за ${connectMs / 1000} с`);
+        else if (raw || (rawOk() && (await rawRoute(log)).bind)) {
+          // свой сокет: для OOB и TTL, а при перехвате на компьютере — для всех способов, через настоящий адаптер
+          upstream = await RawConn.connect(await resolve4(host), 443, { ms: connectMs, bind: (await rawRoute(log)).bind });
+        } else upstream = await withTimeout(Deno.connect({ hostname: await resolve4(host), port: 443 }), connectMs, `нет TCP-соединения с ${host} за ${connectMs / 1000} с`);
       } catch (e) {
         fail(host, e);
         log(`🧩 обход: нет связи с ${host}: ${e.message ?? e}`);
@@ -594,6 +726,7 @@ export class Bypass {
       }
     }
     this.restUntil = Date.now() + this.restMs;
+    forgetRoute();                                // через отдых путь проверим заново: сеть могла смениться
     this.log(`🧩 обход: не помог ни один способ — качаю обычным путём, снова попробую через ${Math.round(this.restMs / 60000)} мин`);
     throw lastErr ?? new Error('обход не помог');
   }
@@ -733,6 +866,43 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000, page
     : 'напрямую рукопожатие проходит';
   out(`  → ${where}`);
   out(`Свой сокет Windows (способы с OOB и TTL): ${rawOk() ? 'есть' : 'нет — эти способы пропущены'}`);
+
+  // Пересобирает ли соединения кто-то посередине (антивирус, VPN, прокси провайдера)
+  if (rawOk()) {
+    out('');
+    try {
+      const gip = await resolve4('www.google.com');
+      const hello = await captureHello('www.google.com');
+      out(`Пересобирает ли кто-то соединения (проба своим сокетом на www.google.com, ${gip}):`);
+      const say = r => {
+        if (!r.plain?.ok) return `проба не удалась — ${r.plain?.err ?? '?'}`;
+        const t = r.ttlR.ok ? `TTL=1: ответ через ${r.ttlR.ms} мс против ${r.plain.ms} — ${r.ttl ? 'соблюдается' : 'не соблюдается'}` : `TTL=1: ${r.ttlR.err}`;
+        const o = !r.oobR.ok ? r.oobR.err : r.oob ? 'сервер выкинул' : r.oobR.first === 0x15 ? 'доехал до сервера (алерт)' : `ответ 0x${r.oobR.first.toString(16)}`;
+        return `${t}; срочный байт: ${o}`;
+      };
+      const d = await probePath(gip, hello);
+      out(`  обычным путём: ${say(d)}`);
+      let viaAdapter = null;
+      if (d.plain?.ok && !d.ok) {
+        for (const a of physAddrs()) {
+          const r = await probePath(gip, hello, a.address);
+          out(`  через адаптер «${a.name}» (${a.address}): ${say(r)}`);
+          if (r.ok) { viaAdapter = a; break; }
+        }
+      }
+      const exe = '%LOCALAPPDATA%\\lazy-music\\helper\\bin\\deno.exe';
+      if (!d.plain?.ok) out('  → проверить не удалось');
+      else if (d.ok) out('  → нет: приёмы с TTL и срочным байтом доходят как задуманы');
+      else if (viaAdapter) out(`  → да, программа на этом компьютере (скорее всего VPN); через адаптер «${viaAdapter.name}» обход идёт мимо неё — помощник так и делает`);
+      else if (!d.ttl) out(`  → да, программа на этом компьютере: пакеты за помощника пересылает она и склеивает нарезку. Чаще всего это антивирус с проверкой трафика (Kaspersky, ESET, Dr.Web, Avast) — добавьте ${exe} в его исключения с отметкой «не проверять сетевой трафик» (или выключите проверку защищённых соединений) и повторите проверку`);
+      else out('  → да, но не на этом компьютере: TTL соблюдается, а срочный байт доезжает до сервера — похоже на прокси провайдера; способы с OOB тут не сработают');
+      forgetRoute();
+      const route = await rawRoute(log);
+      out(`Обход шлёт свой сокет: ${route.bind ? `через адаптер «${route.name}» (${route.bind})` : 'обычным путём'} — ${route.why}`);
+    } catch (e) {
+      out(`Проверить перехват не удалось: ${e?.message ?? e}`);
+    }
+  }
 
   // youtube.com: напрямую и каждым способом
   const page = 'https://www.youtube.com/generate_204';

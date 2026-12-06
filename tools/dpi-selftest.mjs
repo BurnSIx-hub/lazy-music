@@ -4,7 +4,7 @@
 // --net   — ещё и настоящие запросы к YouTube через прокси каждым способом
 // --ytdlp — скачать ролик yt-dlp через прокси во временную папку
 
-import { findSni, splitRecord, STRATEGIES, ORDER, RAW, RawConn, rawOk, tcpProbe, tlsProbe, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
+import { findSni, splitRecord, STRATEGIES, ORDER, RAW, RawConn, rawOk, tcpProbe, tlsProbe, probePath, captureHello, physAddrs, rawRoute, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -217,6 +217,33 @@ if (Deno.args.includes('--net')) {
     ok(status === 204, `YouTube через «${s}»`, `${status || err} за ${Math.round(performance.now() - t0)} мс`);
     client.close(); proxy.close();
   }
+}
+
+// 5½. По желанию — распознавание перехвата: «антивирус» (ретранслятор на
+// 127.0.0.1, сам принимает соединение и открывает своё) пересылает пакет с
+// TTL=1 без опоздания; настоящий путь и путь через адаптер — с опозданием
+if (Deno.args.includes('--net')) {
+  const gip = (await dohA('www.google.com')).ips[0];
+  const gh = await captureHello('www.google.com');
+  ok(findSni(gh) !== null, 'ClientHello для www.google.com пойман');
+  const relay = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  (async () => { try { for await (const c of relay) (async () => {
+    const u = await Deno.connect({ hostname: gip, port: 443 });
+    c.readable.pipeTo(u.writable).catch(() => {}); u.readable.pipeTo(c.writable).catch(() => {});
+  })(); } catch {} })();
+  const orig = RawConn.connect;
+  RawConn.connect = (ip, port, o) => (ip === 'RELAY' ? orig('127.0.0.1', relay.addr.port, o) : orig(ip, port, o));
+  const r = await probePath('RELAY', gh);
+  RawConn.connect = orig;
+  relay.close();
+  ok(r.plain?.ok && !r.ttl && !r.ok, 'перехват на компьютере распознан: TTL=1 пришёл без опоздания', `обычный ${r.plain?.ms} мс, TTL=1 ${r.ttlR?.ms} мс`);
+  const d = await probePath(gip, gh);
+  ok(d.ok, 'настоящий путь: TTL соблюдается, срочный байт выкинут', `обычный ${d.plain?.ms} мс, TTL=1 ${d.ttlR?.ms} мс`);
+  const a = physAddrs()[0];
+  const b = a ? await probePath(gip, gh, a.address) : null;
+  ok(b?.ok, 'путь через адаптер (привязка сокета) работает', a ? `${a.name} ${a.address}` : 'адаптеров нет');
+  const route = await rawRoute();
+  ok(route.bind === null, 'без перехвата обход идёт обычным путём', route.why);
 }
 
 // 6. По желанию — yt-dlp качает ролик через прокси
