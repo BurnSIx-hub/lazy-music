@@ -95,11 +95,159 @@ function cutAt(data, points) {
   return out;
 }
 
+// ── Сокет Windows напрямую (с 2.18.2) ───────────────────────────────────────
+//
+// Нарезки мало, если фильтр собирает пакеты заново: так ТСПУ в России к
+// зиме 2026 — youtube.com просто не отвечает. ByeDPI тогда берёт приёмы
+// уровнем ниже; два из них есть в обычном Winsock, без драйверов:
+//   OOB — к куску приписан один «срочный» байт (MSG_OOB). Сервер выкидывает
+//         его из потока, а фильтр считает частью ClientHello и имени не видит;
+//   disorder — кусок уходит с TTL=1 и умирает на первом же роутере. Фильтр
+//         видит дыру в потоке, а система через долю секунды перепосылает
+//         кусок с обычным TTL, и сервер собирает всё как было.
+// Deno.Conn так не умеет, поэтому сокет к серверу для этих способов свой —
+// через FFI к ws2_32.dll (помощник запущен с -A, FFI разрешён).
+
+let ws;
+function winsock() {
+  if (ws !== undefined) return ws;
+  ws = null;
+  if (Deno.build.os !== 'windows') return ws;
+  try {
+    const S = 'u64';
+    const lib = Deno.dlopen('ws2_32.dll', {
+      WSAStartup: { parameters: ['u16', 'buffer'], result: 'i32' },
+      socket: { parameters: ['i32', 'i32', 'i32'], result: S },
+      // nonblocking — вызов идёт в отдельном потоке и не держит помощник
+      connect: { parameters: [S, 'buffer', 'i32'], result: 'i32', nonblocking: true },
+      recv: { parameters: [S, 'buffer', 'i32', 'i32'], result: 'i32', nonblocking: true },
+      sendAsync: { name: 'send', parameters: [S, 'buffer', 'i32', 'i32'], result: 'i32', nonblocking: true },
+      send: { parameters: [S, 'buffer', 'i32', 'i32'], result: 'i32' },
+      setsockopt: { parameters: [S, 'i32', 'i32', 'buffer', 'i32'], result: 'i32' },
+      getsockopt: { parameters: [S, 'i32', 'i32', 'buffer', 'buffer'], result: 'i32' },
+      shutdown: { parameters: [S, 'i32'], result: 'i32' },
+      closesocket: { parameters: [S], result: 'i32' },
+    });
+    lib.symbols.WSAStartup(0x0202, new Uint8Array(512));
+    ws = lib.symbols;
+  } catch {
+    ws = null;
+  }
+  return ws;
+}
+/** Есть ли свой сокет (Windows и FFI). */
+export const rawOk = () => !!winsock();
+
+const IPPROTO_IP = 0, IP_TTL = 4, IPPROTO_TCP = 6, TCP_NODELAY = 1, MSG_OOB = 1;
+
+/** TCP-соединение на своём сокете: read/write как у Deno.Conn плюс OOB и TTL. */
+export class RawConn {
+  constructor(s) { this.s = s; this.closed = false; this.ttl = 128; }
+
+  /** Соединяется с ip:port (только IPv4); ms — тайм-аут соединения. */
+  static async connect(ip, port, { ms = 10_000 } = {}) {
+    const w = winsock();
+    if (!w) throw new Error('свой сокет недоступен');
+    const s = w.socket(2, 1, IPPROTO_TCP);        // AF_INET, SOCK_STREAM
+    if (BigInt(s) === 0xFFFFFFFFFFFFFFFFn) throw new Error('не удалось создать сокет');   // INVALID_SOCKET
+    const c = new RawConn(s);
+    const addr = new Uint8Array(16);              // sockaddr_in
+    addr[0] = 2;
+    addr[2] = port >> 8; addr[3] = port & 0xff;
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !(n >= 0 && n <= 255))) { c.close(); throw new Error(`не адрес IPv4: ${ip}`); }
+    addr.set(parts, 4);
+    // closesocket из основного потока прерывает зависший connect
+    const timer = setTimeout(() => c.close(), ms);
+    const t0 = performance.now();
+    const r = await w.connect(s, addr, 16);
+    clearTimeout(timer);
+    if (r !== 0) {
+      const timedOut = c.closed;
+      c.close();
+      throw new Error(timedOut ? `нет TCP-соединения с ${ip} за ${ms / 1000} с` : `TCP-соединение с ${ip} не удалось за ${Math.round(performance.now() - t0)} мс`);
+    }
+    c.opt(IPPROTO_TCP, TCP_NODELAY, 1);
+    const v = new Int32Array(1), len = new Int32Array([4]);
+    if (w.getsockopt(s, IPPROTO_IP, IP_TTL, v, len) === 0 && v[0] > 0) c.ttl = v[0];
+    return c;
+  }
+
+  opt(level, name, val) { return !this.closed && ws.setsockopt(this.s, level, name, new Int32Array([val]), 4) === 0; }
+
+  /** Как Deno.Conn.read: число байт или null — соединение закрыто. */
+  async read(buf) {
+    if (this.closed) return null;
+    const n = await ws.recv(this.s, buf, buf.length, 0);
+    return n > 0 ? n : null;
+  }
+
+  /** Отправляет всё; возвращает длину — подходит для writeAll. */
+  async write(data) {
+    let o = 0;
+    while (o < data.length) {
+      if (this.closed) throw new Error('соединение закрыто');
+      const n = await ws.sendAsync(this.s, data.subarray(o), data.length - o, 0);
+      if (n <= 0) throw new Error('сервер оборвал соединение');
+      o += n;
+    }
+    return data.length;
+  }
+
+  /** Кусок плюс один срочный байт: сервер его выкинет, фильтр — нет. */
+  sendOob(data) {
+    const b = new Uint8Array(data.length + 1);
+    b.set(data);
+    b[data.length] = 0x61;
+    if (this.closed || ws.send(this.s, b, b.length, MSG_OOB) !== b.length) throw new Error('не ушёл кусок с OOB');
+  }
+
+  /** Кусок с малым TTL: до сервера не дойдёт, система перепошлёт его сама. */
+  async sendTtl(data, ttl, holdMs = 10) {
+    if (!this.opt(IPPROTO_IP, IP_TTL, ttl)) throw new Error('не удалось сменить TTL');
+    try {
+      if (ws.send(this.s, data, data.length, 0) !== data.length) throw new Error('не ушёл кусок с малым TTL');
+      await sleep(holdMs);                        // пусть пакет уйдёт со старым TTL
+    } finally {
+      this.opt(IPPROTO_IP, IP_TTL, this.ttl);
+    }
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try { ws.shutdown(this.s, 2); } catch {}
+    try { ws.closesocket(this.s); } catch {}
+  }
+}
+
+const oob = data => ({ data, oob: true });
+const ttl1 = data => ({ data, ttl: 1 });
+/** Режет как cutAt и помечает куски: marks — { смещение начала куска: oob | ttl1 }. */
+function cutMark(data, points, marks) {
+  let off = 0;
+  return cutAt(data, points).map(p => { const f = marks[off]; off += p.length; return f ? f(p) : p; });
+}
+
 /**
  * Способы нарезки, от самого действенного по опыту ByeDPI в России.
- * Каждый получает ClientHello и место имени, отдаёт куски на отправку.
+ * Каждый получает ClientHello и место имени, отдаёт куски на отправку:
+ * Uint8Array — обычный кусок, { data, oob } и { data, ttl } — приёмы своего
+ * сокета (способы из RAW).
  */
 export const STRATEGIES = {
+  // ByeDPI «-o1 -s1+s»: первый байт со срочным байтом, имя разрезано после
+  // первой буквы
+  'oob+split': (b, sni) => cutMark(b, [1, sni.start + 1], { 0: oob }),
+  // ByeDPI «--split 1+s --disorder 3+s»: две буквы имени уходят с TTL=1,
+  // фильтр видит дыру, сервер получает их перепосылкой
+  'disorder': (b, sni) => cutMark(b, [sni.start + 1, sni.start + 3], { [sni.start + 1]: ttl1 }),
+  // ByeDPI «-o1 -r5+s -s25+s»: TLS-запись разрезана в имени, срочный байт
+  // после первого, пакет разрезан дальше по имени (+5 — заголовок новой записи)
+  'oob+tlsrec': (b, sni) => cutMark(splitRecord(b, [sni.start + 5]).data, [1, sni.start + 30], { 0: oob }),
+  // ByeDPI «-d1 -s1+s»: первый байт с TTL=1, имя разрезано после первой буквы
+  'disorder-1': (b, sni) => cutMark(b, [1, sni.start + 1], { 0: ttl1 }),
+
   // Имя разрезано и по TLS-записям, и по пакетам: каждая запись — свой пакет,
   // плюс первый байт отдельно
   'tlsrec+split': (b, sni) => {
@@ -128,7 +276,10 @@ export const STRATEGIES = {
   // Только пакеты: первый байт отдельно
   'split-1': b => cutAt(b, [1]),
 };
-export const ORDER = Object.keys(STRATEGIES);
+/** Способы, которым нужен свой сокет (Windows). */
+export const RAW = new Set(['oob+split', 'disorder', 'oob+tlsrec', 'disorder-1']);
+/** Порядок перебора: способы своего сокета первыми, если он есть. */
+export const ORDER = Object.keys(STRATEGIES).filter(s => !RAW.has(s) || rawOk());
 /** Разрезы от начала имени для multisplit. */
 const MULTI = [1, 3, 6, 9, 12, 15, 20, 30];
 
@@ -220,6 +371,15 @@ async function resolve4(host) {
   return ip ?? host;
 }
 
+/** Обещание или ошибка msg через ms; опоздавшее соединение закрывается. */
+function withTimeout(promise, ms, msg) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => { timer = setTimeout(() => { promise.then(c => c?.close?.(), () => {}); rej(new Error(msg)); }, ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function writeAll(conn, data) {
   let o = 0;
   while (o < data.length) o += await conn.write(data.subarray(o));
@@ -232,11 +392,14 @@ async function writeAll(conn, data) {
  *   фильтром на рукопожатии); errors; lastErr — последняя ошибка; hosts — куда ходили.
  * Пускает только на порт 443: помощнику больше ничего не нужно.
  */
-export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = null } = {}) {
+export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = null, connectMs = 10_000 } = {}) {
   const shape = STRATEGIES[strategy];
   if (!shape) throw new Error(`нет способа ${strategy}`);
+  const raw = RAW.has(strategy);
+  if (raw && !rawOk()) throw new Error(`способу ${strategy} нужен свой сокет Windows`);
   const listener = Deno.listen({ hostname: '127.0.0.1', port: 0 });
-  const stats = { down: 0, conns: 0, empty: 0, errors: 0, lastErr: '', hosts: new Set() };
+  // mute — соединения, которые прямо сейчас ждут первого байта от сервера
+  const stats = { down: 0, conns: 0, empty: 0, mute: 0, errors: 0, lastErr: '', hosts: new Set() };
   const fail = (host, e) => { stats.errors++; stats.lastErr = `${host}: ${e?.message ?? e}`; };
   const open = new Set();
 
@@ -253,8 +416,10 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       host = m[1];
       stats.hosts.add(host);
       try {
-        // connect — подмена для самопроверки (tools/dpi-selftest.mjs)
-        upstream = connect ? await connect(host) : await Deno.connect({ hostname: await resolve4(host), port: 443 });
+        // connect(host, raw) — подмена для самопроверки (tools/dpi-selftest.mjs)
+        if (connect) upstream = await connect(host, raw);
+        else if (raw) upstream = await RawConn.connect(await resolve4(host), 443, { ms: connectMs });
+        else upstream = await withTimeout(Deno.connect({ hostname: await resolve4(host), port: 443 }), connectMs, `нет TCP-соединения с ${host} за ${connectMs / 1000} с`);
       } catch (e) {
         fail(host, e);
         log(`🧩 обход: нет связи с ${host}: ${e.message ?? e}`);
@@ -262,7 +427,7 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
         return;
       }
       open.add(upstream);
-      try { upstream.setNoDelay(true); } catch {}
+      try { upstream.setNoDelay?.(true); } catch {}
       stats.conns++;
       await writeAll(client, enc.encode('HTTP/1.1 200 Connection Established\r\n\r\n'));
 
@@ -279,20 +444,31 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       const pieces = sni ? shape(hello, sni) : [hello];
       for (let i = 0; i < pieces.length; i++) {
         if (i) await sleep(gapMs);
-        await writeAll(upstream, pieces[i]);
+        const p = pieces[i];
+        if (p instanceof Uint8Array) await writeAll(upstream, p);
+        else if (p.oob) upstream.sendOob(p.data);
+        else if (p.ttl) await upstream.sendTtl(p.data, p.ttl, gapMs);
       }
 
-      // Дальше — просто труба в обе стороны
+      // Дальше — просто труба в обе стороны (одна и та же для Deno.Conn и RawConn)
       piped = true;
-      const up = client.readable.pipeTo(upstream.writable).catch(() => {});
-      const down = upstream.readable
-        .pipeThrough(new TransformStream({ transform(c, ctl) { got += c.length; stats.down += c.length; ctl.enqueue(c); } }))
-        .pipeTo(client.writable).catch(e => fail(host, e));
+      stats.mute++;
+      const pump = async (from, to, count) => {
+        const buf = new Uint8Array(65536);
+        for (;;) {
+          const n = await from.read(buf);
+          if (n === null) return;
+          if (count) { if (!got) stats.mute--; got += n; stats.down += n; }
+          await writeAll(to, buf.subarray(0, n));
+        }
+      };
+      const up = pump(client, upstream, false).catch(() => {});
+      const down = pump(upstream, client, true).catch(e => fail(host, e));
       await Promise.race([up, down]);
     } catch (e) {
       fail(host, e);
     } finally {
-      if (piped && !got) { stats.empty++; if (!stats.lastErr) stats.lastErr = `${host}: сервер не ответил ни байтом`; }
+      if (piped && !got) { stats.mute--; stats.empty++; if (!stats.lastErr) stats.lastErr = `${host}: сервер не ответил ни байтом`; }
       for (const c of [client, upstream]) {
         if (!c) continue;
         open.delete(c);
@@ -349,7 +525,7 @@ export class Bypass {
     this.good = null;
     this.restUntil = 0;
     try { if (store) this.good = JSON.parse(Deno.readTextFileSync(store)).strategy ?? null; } catch {}
-    if (!STRATEGIES[this.good]) this.good = null;
+    if (!ORDER.includes(this.good)) this.good = null;
   }
 
   /** Обход отдыхает: недавно не помог ни один способ. */
@@ -456,6 +632,42 @@ async function pull(url, { client, ms = 10_000, range = null } = {}) {
   }
 }
 
+const short = e => String(e?.message ?? e).split('\n')[0].slice(0, 160);
+
+/** TCP до ip:443: { ok, ms, err }. */
+export async function tcpProbe(ip, ms, port = 443) {
+  const t0 = performance.now();
+  try {
+    const c = await withTimeout(Deno.connect({ hostname: ip, port }), ms, `нет соединения за ${ms / 1000} с`);
+    c.close();
+    return { ok: true, ms: Math.round(performance.now() - t0) };
+  } catch (e) {
+    return { ok: false, err: short(e) };
+  }
+}
+
+/** TLS-рукопожатие с ip:443 под именем name: { ok, ms, err }. */
+export async function tlsProbe(ip, name, ms, port = 443) {
+  const t0 = performance.now();
+  let conn = null, tls = null, dead = false;
+  const work = (async () => {
+    conn = await Deno.connect({ hostname: ip, port });
+    if (dead) return conn.close();
+    tls = await Deno.startTls(conn, { hostname: name });
+    if (dead) return tls.close();
+    await tls.handshake();
+  })();
+  try {
+    await withTimeout(work, ms, `нет ответа за ${ms / 1000} с`);
+    return { ok: true, ms: Math.round(performance.now() - t0) };
+  } catch (e) {
+    return { ok: false, err: short(e) };
+  } finally {
+    dead = true;
+    try { tls ? tls.close() : conn?.close(); } catch {}
+  }
+}
+
 const speed = r => (r.ms ? `${Math.round(r.bytes / 1024 / (r.ms / 1000))} КБ/с` : '—');
 const kb = n => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} МБ` : `${Math.round(n / 1024)} КБ`);
 
@@ -463,7 +675,7 @@ const kb = n => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} МБ` : `${
  * Полная проверка. mediaUrl(proxyUrl|null) → ссылка на звук ролика с
  * googlevideo (через yt-dlp помощника) или ошибка. → текст отчёта.
  */
-export async function check({ mediaUrl = null, log = () => {}, ms = 10_000 } = {}) {
+export async function check({ mediaUrl = null, log = () => {}, ms = 10_000, pageMs = 6_000 } = {}) {
   const lines = [];
   const out = s => { lines.push(s); log(`🧩 проверка: ${s}`); };
   out(`Lazy Music — проверка обхода замедления, ${new Date().toLocaleString('ru-RU')}`);
@@ -501,6 +713,27 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000 } = {
     }
   }
 
+  // Где рвётся напрямую: TCP, TLS с именем YouTube, TLS с чужим именем на
+  // тот же адрес. Так видно, режет фильтр по адресу, по имени или всё подряд
+  out('');
+  const ip = await resolve4('www.youtube.com');
+  out(`Где рвётся напрямую (www.youtube.com, адрес ${ip}):`);
+  const tcp = await tcpProbe(ip, pageMs);
+  out(`  TCP-соединение: ${tcp.ok ? `есть, ${tcp.ms} мс` : tcp.err}`);
+  let ytTls = null, ggTls = null;
+  if (tcp.ok) {
+    ytTls = await tlsProbe(ip, 'www.youtube.com', pageMs);
+    out(`  TLS с именем www.youtube.com: ${ytTls.ok ? `есть, ${ytTls.ms} мс` : ytTls.err}`);
+    ggTls = await tlsProbe(ip, 'www.google.com', pageMs);
+    out(`  TLS с именем www.google.com на тот же адрес: ${ggTls.ok ? `есть, ${ggTls.ms} мс` : ggTls.err}`);
+  }
+  const where = !tcp.ok ? 'адрес закрыт целиком (блокировка по IP) — нарезка имени тут не поможет'
+    : !ytTls.ok && ggTls.ok ? 'фильтр смотрит на имя сервера (SNI) — против этого и работают способы обхода'
+    : !ytTls.ok ? 'к этому адресу не проходит никакой TLS — фильтр режет не только по имени'
+    : 'напрямую рукопожатие проходит';
+  out(`  → ${where}`);
+  out(`Свой сокет Windows (способы с OOB и TTL): ${rawOk() ? 'есть' : 'нет — эти способы пропущены'}`);
+
   // youtube.com: напрямую и каждым способом
   const page = 'https://www.youtube.com/generate_204';
   const paths = [{ name: 'напрямую', client: undefined, proxy: null }];
@@ -511,9 +744,11 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000 } = {
   out('');
   out('youtube.com (короткий ответ):');
   for (const p of paths) {
-    const r = await pull(page, { client: p.client, ms });
+    const r = await pull(page, { client: p.client, ms: pageMs });
     p.page = r;
-    const extra = p.proxy && (p.proxy.stats.empty || p.proxy.stats.errors) ? ` — прокси: без ответа ${p.proxy.stats.empty}, ошибок ${p.proxy.stats.errors}${p.proxy.stats.lastErr ? `, ${p.proxy.stats.lastErr}` : ''}` : '';
+    // Что видел прокси: соединился ли с сервером и ответил ли тот хоть байтом
+    const st = p.proxy?.stats;
+    const extra = st ? ` [соединений ${st.conns}, без ответа ${st.empty + st.mute}${st.errors ? `, ошибок ${st.errors}` : ''}${st.lastErr && !r.status ? `; ${st.lastErr}` : ''}]` : '';
     out(`  ${p.name}: ${r.status ? `${r.status} за ${r.ms} мс` : r.err}${extra}`);
   }
 
@@ -529,6 +764,7 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000 } = {
   if (media) {
     out('Скачивание звука с googlevideo (до 4 МБ, до 10 с):');
     for (const p of paths) {
+      if (p.proxy && !p.page.status) { out(`  ${p.name}: пропущен — youtube.com через него не ответил`); continue; }
       const r = await pull(media, { client: p.client, ms, range: 4 * 1024 * 1024 });
       p.media = r;
       out(`  ${p.name}: ${r.err ? r.err : ''}${r.bytes ? `${r.err ? '; ' : ''}${kb(r.bytes)} за ${(r.ms / 1000).toFixed(1)} с — ${speed(r)}` : ''}${r.status && r.status >= 400 ? ` (HTTP ${r.status})` : ''}`);
@@ -545,7 +781,7 @@ export async function check({ mediaUrl = null, log = () => {}, ms = 10_000 } = {
   if (media && rate(direct.media) > 300 * 1024) out('Вывод: напрямую звук качается быстро — замедления здесь нет (или помощник идёт через VPN).');
   else if (best && rate(best.media) > 300 * 1024) out(`Вывод: замедление есть, обход помогает — лучший ${best.name} (${speed(best.media)}).`);
   else if (media) out('Вывод: ни один способ не дал нормальной скорости — этому фильтру нарезки имени мало.');
-  else if (!paths.some(p => p.page.status)) out('Вывод: youtube.com не отвечает ни напрямую, ни через обход.');
+  else if (!paths.some(p => p.page.status)) out(`Вывод: youtube.com не отвечает ни напрямую, ни через обход; напрямую — ${where}.`);
   else out('Вывод: youtube.com отвечает, но ссылку на звук получить не удалось — см. строки выше.');
 
   for (const p of paths) { try { p.client?.close(); } catch {} p.proxy?.close(); }

@@ -22,8 +22,9 @@ export async function runDpiCheck() {
   ui.notifications.info(L('DpiCheckRunning'));
   let res, data;
   try {
-    // Проверка идёт до пары минут: шесть путей, по 10 секунд на каждый
-    res = await fetch(`${LMApp.HELPER_URL}/api/dpi/check`, { method: 'POST', signal: AbortSignal.timeout(240_000) });
+    // Проверка идёт до нескольких минут: дюжина путей, по 6 секунд на ответ
+    // youtube.com и по 10 на скачивание звука
+    res = await fetch(`${LMApp.HELPER_URL}/api/dpi/check`, { method: 'POST', signal: AbortSignal.timeout(420_000) });
     data = await res.json().catch(() => ({}));
   } catch {
     ui.notifications.error(L('HelperDownCheck'));

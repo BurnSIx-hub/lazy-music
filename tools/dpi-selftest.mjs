@@ -4,7 +4,7 @@
 // --net   — ещё и настоящие запросы к YouTube через прокси каждым способом
 // --ytdlp — скачать ролик yt-dlp через прокси во временную папку
 
-import { findSni, splitRecord, STRATEGIES, ORDER, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
+import { findSni, splitRecord, STRATEGIES, ORDER, RAW, RawConn, rawOk, tcpProbe, tlsProbe, startProxy, Bypass, netError, dohA } from '../server/dpi.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -27,6 +27,8 @@ async function readAll(conn, ms = 400) {
   await sleep(ms);
   return q.splice(0);
 }
+// Куски способа: что получит сервер (срочный байт он выкинет, кусок с TTL=1 получит перепосылкой)
+const data = ps => ps.map(p => (p instanceof Uint8Array ? p : p.data));
 const join = cs => { const o = new Uint8Array(cs.reduce((n, c) => n + c.length, 0)); let p = 0; for (const c of cs) { o.set(c, p); p += c.length; } return o; };
 
 // 1. Настоящий ClientHello: ловим, как его шлёт Deno (rustls) серверу www.youtube.com
@@ -50,7 +52,7 @@ const origBody = hello.subarray(5, 5 + ((hello[3] << 8) | hello[4]));
 
 // 2. Каждый способ: сервер получает то же рукопожатие, а имя целиком нигде не лежит
 for (const s of ORDER) {
-  const pieces = STRATEGIES[s](hello, sni);
+  const pieces = data(STRATEGIES[s](hello, sni));
   const all = join(pieces);
   const { body, n } = unrecord(all);
   const same = body.length === origBody.length && body.every((x, i) => x === origBody[i]);
@@ -65,7 +67,7 @@ for (const s of ORDER) {
 // 3. Прокси: CONNECT, нарезка доходит до «сервера», ответ идёт обратно
 for (const s of ORDER) {
   const srv = Deno.listen({ hostname: '127.0.0.1', port: 0 });
-  const proxy = startProxy(s, { connect: () => Deno.connect({ hostname: '127.0.0.1', port: srv.addr.port }), gapMs: 30 });
+  const proxy = startProxy(s, { connect: (_h, raw) => (raw ? RawConn.connect('127.0.0.1', srv.addr.port) : Deno.connect({ hostname: '127.0.0.1', port: srv.addr.port })), gapMs: 30 });
   const c = await Deno.connect({ hostname: '127.0.0.1', port: proxy.port });
   await c.write(enc.encode('CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n'));
   const head = dec.decode(join(await readAll(c, 300)));
@@ -74,7 +76,7 @@ for (const s of ORDER) {
   const got = await readAll(up, 700);
   await up.write(enc.encode('pong'));
   const back = dec.decode(join(await readAll(c, 300)));
-  const expect = join(STRATEGIES[s](hello, sni));
+  const expect = join(data(STRATEGIES[s](hello, sni)));
   const recv = join(got);
   ok(head.startsWith('HTTP/1.1 200') && recv.length === expect.length && recv.every((x, i) => x === expect[i]) && back === 'pong',
     `прокси «${s}»: туда нарезано, обратно целиком`, `пакетов у сервера ${got.length}; head=${JSON.stringify(head.slice(0,20))} recv=${recv.length}/${expect.length} back=${back}`);
@@ -89,6 +91,51 @@ for (const s of ORDER) {
   c.close(); proxy.close();
 }
 
+// 3¼. Свой сокет Windows: способы с OOB и TTL есть и стоят первыми
+ok(rawOk() && ORDER.slice(0, RAW.size).every(s => RAW.has(s)), 'свой сокет есть, его способы — первыми', ORDER.join(', '));
+{
+  const srv = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  const c = await RawConn.connect('127.0.0.1', srv.addr.port);
+  const up = await srv.accept();
+  c.sendOob(enc.encode('ab'));
+  await sleep(30);
+  await c.sendTtl(enc.encode('cd'), 1);
+  await c.write(enc.encode('ef'));
+  const got = dec.decode(join(await readAll(up, 300)));
+  await up.write(enc.encode('xyz'));
+  const buf = new Uint8Array(16);
+  const n = await c.read(buf);
+  ok(got === 'abcdef' && dec.decode(buf.subarray(0, n)) === 'xyz', 'свой сокет: срочный байт сервер выкинул, кусок с TTL дошёл, ответ читается', JSON.stringify(got));
+  ok(c.ttl > 1, 'свой сокет: обычный TTL прочитан', String(c.ttl));
+  c.close(); c.close();
+  ok((await readAll(up, 200)).length === 0, 'свой сокет: двойное закрытие не роняет');
+  up.close(); srv.close();
+  const closed = Deno.listen({ hostname: '127.0.0.1', port: 0 }); const port = closed.addr.port; closed.close();
+  let e1 = null; try { await RawConn.connect('127.0.0.1', port, { ms: 3000 }); } catch (e) { e1 = e; }
+  ok(e1 && /не удалось/.test(e1.message), 'свой сокет: закрытый порт — ошибка', e1?.message);
+  const t0 = performance.now(); let e2 = null;
+  try { await RawConn.connect('10.255.255.1', 443, { ms: 700 }); } catch (e) { e2 = e; }
+  const dt = performance.now() - t0;
+  ok(e2 && /нет TCP-соединения/.test(e2.message) && dt < 2000, 'свой сокет: тайм-аут соединения', `${e2?.message} за ${Math.round(dt)} мс`);
+}
+
+// 3⅓. Проверка «где рвётся» не виснет, когда сервер молчит (так у ТСПУ)
+{
+  let t0 = performance.now();
+  const t = await tcpProbe('10.255.255.1', 700);
+  ok(!t.ok && /нет соединения/.test(t.err) && performance.now() - t0 < 1500, 'TCP в пустоту — «нет соединения» по тайм-ауту', t.err);
+  const srv = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  const held = [];
+  (async () => { try { for await (const c of srv) held.push(c); } catch {} })();
+  t0 = performance.now();
+  const r = await tlsProbe('127.0.0.1', 'www.youtube.com', 700, srv.addr.port);
+  ok(!r.ok && /нет ответа/.test(r.err) && performance.now() - t0 < 1500, 'TLS к молчащему серверу — «нет ответа» по тайм-ауту', r.err);
+  const tc = await tcpProbe('127.0.0.1', 700, srv.addr.port);
+  ok(tc.ok, 'TCP к живому порту — есть', JSON.stringify(tc));
+  for (const c of held) try { c.close(); } catch {}
+  srv.close();
+}
+
 // 3½. Сервер принял соединение и молчит — прокси считает его «без ответа»
 {
   const srv = Deno.listen({ hostname: '127.0.0.1', port: 0 });
@@ -99,9 +146,10 @@ for (const s of ORDER) {
   await c.write(hello);
   const up = await srv.accept();
   await readAll(up, 200);
+  ok(proxy.stats.mute === 1 && proxy.stats.empty === 0, 'сервер молчит — соединение видно как «ждёт ответа»', JSON.stringify({ mute: proxy.stats.mute }));
   up.close();
   await readAll(c, 300);
-  ok(proxy.stats.empty === 1 && /не ответил/.test(proxy.stats.lastErr), 'молчащий сервер — «без ответа»', JSON.stringify({ empty: proxy.stats.empty, last: proxy.stats.lastErr }));
+  ok(proxy.stats.mute === 0 && proxy.stats.empty === 1 && /не ответил/.test(proxy.stats.lastErr), 'молчащий сервер — «без ответа»', JSON.stringify({ empty: proxy.stats.empty, last: proxy.stats.lastErr }));
   c.close(); srv.close(); proxy.close();
 }
 
