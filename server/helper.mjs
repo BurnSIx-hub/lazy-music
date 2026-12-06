@@ -30,6 +30,7 @@
  *                                  → { ready: true, url: "…/<vid>.sc.m4a", sc: true }
  *   GET /api/yt/prefetch?id=<vid>[&a=…&t=…]  → { started: true }   (скачивание в фоне)
  *        n=<своё название> — для имени файла; nosc=1 — без копии с SoundCloud
+ *        dpi=1 / dpi=0 — обход замедления YouTube вкл./выкл. (dpi.mjs, с 2.18.0)
  *   GET /api/cache/status          → { files: n, bytes: n }
  *   POST /api/cache/names {id: {a, t}} → { urls: {id: url} }   (переименовать файлы)
  *   POST /api/cache/keep  [id, …]  → { kept: n }   (плейлисты целиком — не стирать)
@@ -209,6 +210,13 @@ function newestCookies() {
   return best;
 }
 
+/** Возраст самого свежего cookies.txt в днях; null — файла нет. */
+function cookiesAgeDays() {
+  const c = newestCookies();
+  if (!c) return null;
+  try { return Math.floor((Date.now() - (Deno.statSync(c).mtime?.getTime() ?? Date.now())) / 86400000); } catch { return null; }
+}
+
 // ── Скачивание (один трек качается один раз, даже при параллельных запросах) ─
 
 const inFlight = new Map();
@@ -237,16 +245,36 @@ async function _download(id, who) {
   await Deno.mkdir(CACHE, { recursive: true });
   // Проверка «не бот» ещё держится — YouTube не спрашиваем: вопрос её продлит
   if (botPaused()) return fromSoundcloud(id, who, new BotCheck());
-  // Сначала быстрым путём, потом обычным — см. FAST_CLIENT
-  try {
+  // Сначала быстрым путём, потом обычным — см. FAST_CLIENT.
+  // net — через прокси обхода: { proxy, signal, label }
+  const both = async net => {
     try {
-      return named(await ytdlp(id, true));
+      return await ytdlp(id, true, net);
     } catch (e) {
       // Проверка «не бот» относится к адресу, а не к клиенту: обычный путь её не обойдёт
       if (e instanceof BotCheck) throw e;
+      // Через обход беда со связью — это про способ нарезки, а не про клиент
+      if (net && (net.signal?.aborted || dpiMod?.netError(e))) throw e;
       log(`↪️ ${id}: быстрый путь не вышел, качаю обычным`);
-      return named(await ytdlp(id, false));
+      return await ytdlp(id, false, net);
     }
+  };
+  try {
+    const b = dpiOn ? await loadBypass() : null;
+    if (b && !b.resting()) {
+      try {
+        return named(await b.run(
+          (proxy, signal) => both({ proxy, signal }),
+          { bad: e => e instanceof BotCheck || e instanceof AgeCheck, label: ` (${id})` }));
+      } catch (e) {
+        if (e instanceof BotCheck) {
+          log(`🧩 обход: YouTube и через обход просит подтвердить, что не бот. Похоже, VPN не пропускает помощник мимо себя — нужно исключение для ${Deno.execPath()}`);
+        }
+        if (e instanceof BotCheck || e instanceof AgeCheck) throw e;
+        log(`↪️ ${id}: через обход не вышло (${e.message ?? e}), качаю обычным путём`);
+      }
+    }
+    return named(await both(null));
   } catch (e) {
     // 18+ без входа не отдаст ни один путь — копия с SoundCloud выручит и тут
     if (e instanceof BotCheck || e instanceof AgeCheck) return fromSoundcloud(id, who, e);
@@ -270,12 +298,43 @@ async function _download(id, who) {
 // на 30 секунд или звук под DRM — такие не годятся.
 
 class BotCheck extends Error {
-  constructor(msg = 'YouTube просит подтвердить, что вы не бот') { super(msg); }
+  constructor(msg = 'YouTube просит подтвердить, что вы не бот') { super(msg); this.code = 'bot'; }
 }
 
 /** Ролик 18+: YouTube отдаёт его только аккаунту с подтверждённым возрастом. Паузы не ставит. */
 class AgeCheck extends Error {
-  constructor() { super('Ролик 18+: YouTube отдаёт его только после входа в аккаунт с подтверждённым возрастом'); }
+  constructor() { super('Ролик 18+: YouTube отдаёт его только после входа в аккаунт с подтверждённым возрастом'); this.code = 'age'; }
+}
+
+// ── Обход замедления YouTube (dpi.mjs, с 2.18.0) ─────────────────────────────
+//
+// Включает модуль настройкой «Обход замедления YouTube»: в каждом запросе
+// на скачивание приходит dpi=1. Тогда yt-dlp качает через маленький прокси,
+// который режет имя сервера в первом пакете, — так фильтр провайдера его не
+// узнаёт. Подробности и перебор способов — в dpi.mjs. Файл подгружается
+// только при включённом обходе: нет его — помощник работает как раньше.
+
+let dpiOn = false;
+/** Модуль dpi.mjs и его Bypass, когда загружены. */
+let dpiMod = null, dpiBypass = null;
+let dpiLoading = null;
+
+function setDpi(on) {
+  if (on === dpiOn) return;
+  dpiOn = on;
+  log(on ? '🧩 Обход замедления YouTube включён' : '🧩 Обход замедления YouTube выключен');
+}
+
+function loadBypass() {
+  dpiLoading ??= import('./dpi.mjs')
+    .then(m => {
+      dpiMod = m;
+      dpiBypass = new m.Bypass({ store: `${Deno.env.get('LOCALAPPDATA')}\\lazy-music\\dpi.json`, log });
+      if (dpiBypass.good) log(`🧩 обход: начинаю со способа «${dpiBypass.good}» — он работал в прошлый раз`);
+      return dpiBypass;
+    })
+    .catch(e => { log(`⛔ обход: dpi.mjs не загрузился: ${e.message ?? e}`); return null; });
+  return dpiLoading;
 }
 
 const BOT_PAUSE_MS = 60_000;
@@ -413,7 +472,7 @@ function sameTrack(row, artist, title) {
  */
 const FAST_CLIENT = 'youtube:player_client=visionos';
 
-async function ytdlp(id, fast) {
+async function ytdlp(id, fast, net = null) {
   const args = [
     '-f', 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',
     '--no-playlist', '--no-warnings', '-q',
@@ -429,16 +488,25 @@ async function ytdlp(id, fast) {
   if (fast) args.push('--extractor-args', FAST_CLIENT);
   const cookies = newestCookies();
   if (cookies) args.push('--cookies', cookies);
+  if (net?.proxy) args.push('--proxy', net.proxy);
   args.push(`https://www.youtube.com/watch?v=${id}`);
 
-  log(`⏬ Качаю с YouTube: ${id}${cookies ? '' : ' (без cookies!)'}`);
+  log(`⏬ Качаю с YouTube: ${id}${cookies ? '' : ' (без cookies!)'}${net?.proxy ? ' — через обход' : ''}`);
   const out = await new Deno.Command(YTDLP, {
     args,
     // bin/ добавляем в PATH — там лежит deno.exe, нужный yt-dlp
     // для расшифровки ссылок YouTube (EJS challenge)
     env: { PATH: `${BIN};${Deno.env.get('PATH') ?? ''}` },
     stdout: 'piped', stderr: 'piped',
-  }).output();
+    // Сторож обхода обрывает yt-dlp, если через прокси идёт слишком медленно
+    ...(net?.signal ? { signal: net.signal } : {}),
+  }).output().catch(e => { if (net?.signal?.aborted) return null; throw e; });
+
+  if (net?.signal?.aborted) {
+    // Оборванный на середине файл yt-dlp оставляет как .part — убрать
+    try { for (const e of Deno.readDirSync(CACHE)) if (e.name.startsWith(`${id}.`) && /\.part|\.ytdl$/.test(e.name)) Deno.removeSync(`${CACHE}\\${e.name}`); } catch {}
+    throw Object.assign(new Error('оборвано: через обход слишком медленно'), { code: 'slow' });
+  }
 
   if (!out.success) {
     const err = new TextDecoder('utf-8').decode(out.stderr).trim().split('\n').pop() || 'yt-dlp failed';
@@ -454,7 +522,7 @@ async function ytdlp(id, fast) {
   }
 
   const f = cachedFile(id);
-  if (!f) throw new Error('Файл не появился в кэше после скачивания');
+  if (!f) throw Object.assign(new Error('Файл не появился в кэше после скачивания'), { code: 'nofile' });
   log(`✅ В кэше: ${f}`);
   // Настоящий звук пришёл — копия с SoundCloud больше не нужна
   const sc = scFile(id);
@@ -489,6 +557,9 @@ async function probe(urls, perUrl) {
   ];
   const cookies = newestCookies();
   if (cookies) args.push('--cookies', cookies);
+  // Обход — только уже найденным способом: перебирать его ради ленты радио долго
+  const viaBypass = dpiOn ? dpiBypass?.knownUrl() : null;
+  if (viaBypass) args.push('--proxy', viaBypass);
   args.push(...urls);
   const out = await new Deno.Command(YTDLP, {
     args,
@@ -600,15 +671,18 @@ async function handler(req) {
     }
   }
 
+  // Настройка модуля «Обход замедления YouTube» приезжает с каждым скачиванием
+  if (u.searchParams.has('dpi')) setDpi(u.searchParams.get('dpi') === '1');
+
   if (u.pathname === '/api/ping') return json({ ok: true }, 200, origin);
 
   if (u.pathname === '/api/yt/ensure') {
-    if (!ID_RE.test(id)) return json({ ready: false, error: 'Некорректный ID видео' }, 400, origin);
+    if (!ID_RE.test(id)) return json({ ready: false, error: 'Некорректный ID видео', code: 'badid' }, 400, origin);
     try {
       const { file, sc } = await download(id, who(u));
       return json({ ready: true, url: urlOf(file), sc }, 200, origin);
     } catch (e) {
-      return json({ ready: false, error: String(e.message ?? e), bot: e instanceof BotCheck }, 502, origin);
+      return json({ ready: false, error: String(e.message ?? e), bot: e instanceof BotCheck, code: e.code, cookies: e instanceof BotCheck ? cookiesAgeDays() : undefined }, 502, origin);
     }
   }
 

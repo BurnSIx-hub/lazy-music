@@ -526,5 +526,33 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   app._loadingId = null;
 }
 
+// 18. YouTube просит «не бот»: Мастеру — подсказка про cookies (не чаще раза в 5 мин),
+//     а пропуск трека объясняет, почему не скачался
+{
+  const app = await mkApp();
+  const answer = body => async () => ({ ok: false, status: 502, json: async () => body });
+  const tryPlay = async (id, body) => { fetchImpl = answer(body); app.track = T(id); notes.length = 0; await app._playTrack(id); };
+  await tryPlay('zz1', { ready: false, error: 'x', bot: true, code: 'bot', cookies: null });
+  ok(notes.some(n => n[1] === 'LAZYMUSIC.BotCheckNoCookies') && !notes.some(n => n[1].startsWith('LAZYMUSIC.CacheFailed')), 'не бот, cookies нет — подсказка вместо «не скачался»', JSON.stringify(notes));
+  ok(app._botFailed === 'zz1', 'трек запомнен как не скачанный из-за проверки');
+  await tryPlay('zz2', { ready: false, error: 'x', bot: true, code: 'bot', cookies: 30 });
+  ok(!notes.some(n => n[1].startsWith('LAZYMUSIC.BotCheck')), 'повтор в течение 5 минут — без подсказки');
+  const later = Date.now() + 6 * 60_000;
+  ok(app._botNotice(30, later).startsWith('LAZYMUSIC.BotCheckOldCookies') && app._botNotice(30, later + 1000) === null, 'через 5 минут — снова; старые cookies названы');
+  ok(app._botNotice(2, later + 7 * 60_000) === 'LAZYMUSIC.BotCheck' && app._botNotice(undefined, later + 14 * 60_000) === 'LAZYMUSIC.BotCheck', 'свежие cookies или старый помощник — общая подсказка');
+  app.relayMode = false; app.queue = liked.map(T); app._skippedIds?.clear(); notes.length = 0;
+  app._onYTError({ data: 150 });
+  ok(notes.some(n => n[1].includes('ErrEmbedBot')), 'пропуск: «не дал скачать, а встраивать запрещено»', JSON.stringify(notes));
+  app._errorHandling = false;
+  await tryPlay('zz3', { ready: false, error: 'сеть' });
+  ok(notes.some(n => n[1].startsWith('LAZYMUSIC.CacheFailed')) && app._botFailed === null, 'другая ошибка — прежнее «не скачался»');
+  fetchImpl = async () => { throw new Error('нет сети'); };
+  const helperSrc = () => app._relaySources()[0];
+  ok(helperSrc().ensure('x').endsWith('&dpi=0'), 'обход выключен — помощник узнаёт dpi=0');
+  settingVals.dpiBypass = true;
+  ok(helperSrc().ensure('x').endsWith('&dpi=1') && helperSrc().prefetch('x').endsWith('&dpi=1'), 'обход включён — dpi=1 и в скачивании, и в предзагрузке');
+  delete settingVals.dpiBypass;
+}
+
 console.log(`\nитого: ${pass} ок, ${fail} ошибок`);
 process.exit(fail ? 1 : 0);

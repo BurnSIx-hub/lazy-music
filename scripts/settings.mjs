@@ -54,6 +54,9 @@ export class LMSettings {
       // Сводка своих списков с приложением на ПК — у каждого мира своя:
       // пробный мир не должен сводиться с настоящей библиотекой
       ['hubSync',          Boolean, true,  true,  'world',  'LAZYMUSIC.Settings.HubSync',          'LAZYMUSIC.Settings.HubSyncHint'],
+      // Обход замедления YouTube в помощнике (server/dpi.mjs) — помощник свой
+      // у каждого компьютера Мастера, поэтому и настройка своя
+      ['dpiBypass',        Boolean, false, true,  'client', 'LAZYMUSIC.Settings.DpiBypass',        'LAZYMUSIC.Settings.DpiBypassHint'],
       // Телефон настраивается в своём окне, а не здесь: адрес и код человек
       // переписывает с экрана телефона разом, и разносить их по двум местам
       // незачем. config: false — в общем списке настроек их не показываем
@@ -62,8 +65,8 @@ export class LMSettings {
     ];
     for (const [key, type, def, config, scope, name, hint] of defs) {
       game.settings.register(MODULE_ID, key, {
-        name: game.i18n.localize(name),
-        hint: game.i18n.localize(hint),
+        name,
+        hint,
         scope, config, type, default: def,
         onChange: (v) => this._lsSet(key, v)
       });

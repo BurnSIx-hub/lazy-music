@@ -318,7 +318,7 @@ export class PlayerReceiver {
           ? `<img src="${esc(albumArt)}" class="lm-banner-art" alt="">`
           : `<div class="lm-banner-art-ph"><i class="fas fa-music"></i></div>`}
         <div class="lm-banner-info">
-          <div class="lm-banner-title">${esc(displayTitle || title || 'Unknown')}</div>
+          <div class="lm-banner-title">${esc(displayTitle || title || game.i18n.localize('LAZYMUSIC.UnknownTrack'))}</div>
           <div class="lm-banner-artist">${esc(artist || '')}</div>
         </div>
         <div class="lm-banner-eq"><span></span><span></span><span></span><span></span></div>

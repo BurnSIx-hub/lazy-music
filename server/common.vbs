@@ -201,6 +201,8 @@ Sub StartHelper()
   End If
   If Not f.FileExists(dst & "\bin\yt-dlp.exe") Then f.CopyFile src & "\bin\yt-dlp.exe", dst & "\bin\yt-dlp.exe", True
   f.CopyFile src & "\helper.mjs", dst & "\helper.mjs", True
+  ' Bypass of YouTube throttling (2.18.0); the helper loads it only when enabled
+  If f.FileExists(src & "\dpi.mjs") Then f.CopyFile src & "\dpi.mjs", dst & "\dpi.mjs", True
   Err.Clear
   On Error GoTo 0
 

@@ -837,14 +837,16 @@ export class LMApp extends HandlebarsApp {
     // Исполнитель и название — помощнику для копии с SoundCloud, когда YouTube
     // просит подтвердить, что не бот (helper.mjs, с 2.15.0)
     // Своё название — для имени файла (с 2.16.0)
+    // Обход замедления YouTube (с 2.18.0) — помощник узнаёт о настройке из запроса
+    const dpi = `&dpi=${LMSettings.get('dpiBypass') ? 1 : 0}`;
     const who = t => (t?.title ? `&a=${encodeURIComponent(t.artist || '')}&t=${encodeURIComponent(t.title)}` : '') +
       (t?.displayTitle && t.displayTitle !== t.title ? `&n=${encodeURIComponent(t.displayTitle)}` : '');
     const sources = [{
       name:        'помощник',
       local:       true, // качает в нашу же папку кэша — результат можно запомнить
       ping:        () => `${h}/api/ping`,
-      ensure:      (id, t) => `${h}/api/yt/ensure?id=${encodeURIComponent(id)}${who(t)}`,
-      prefetch:    (id, t) => `${h}/api/yt/prefetch?id=${encodeURIComponent(id)}${who(t)}`,
+      ensure:      (id, t) => `${h}/api/yt/ensure?id=${encodeURIComponent(id)}${who(t)}${dpi}`,
+      prefetch:    (id, t) => `${h}/api/yt/prefetch?id=${encodeURIComponent(id)}${who(t)}${dpi}`,
       cacheStatus: () => `${h}/api/cache/status`,
       cacheClear:  () => `${h}/api/cache/clear`,
       cacheClearOptions: { method: 'POST' },
@@ -996,13 +998,15 @@ export class LMApp extends HandlebarsApp {
 
     // Различаем «никто не ответил» (помощник не запущен) и «ответил отказом»
     // (запущен, но конкретный трек не скачался — например, протухли cookies).
-    let url = null, source = null, answered = false, failure = null, scCopy = false;
+    let url = null, source = null, answered = false, failure = null, scCopy = false, bot = null;
     for (const s of this._relaySources()) {
       try {
         const res  = await fetch(s.ensure(videoId, this.track?.id === videoId ? this.track : null));
         answered = true;
         const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ready) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.code === 'bot' || data.bot) bot = { cookies: data.cookies };
+        const known = { bot: 'ErrBot', age: 'ErrAge', nofile: 'ErrNoFile', badid: 'ErrBadId' }[data.code];
+        if (!res.ok || !data.ready) throw new Error(known ? L(known) : data.error || `HTTP ${res.status}`);
         url = s.resolve(data);
         source = s;
         scCopy = Boolean(data.sc);
@@ -1023,7 +1027,11 @@ export class LMApp extends HandlebarsApp {
     //    вовсе нет, в окне появляется подсказка, как включить кэширование
     if (!url) {
       this._logTrack(videoId, 'youtube', { why: answered ? 'не скачался' : 'помощник не отвечает' });
-      if (answered) {
+      this._botFailed = bot ? videoId : null;
+      if (bot) {
+        const msg = this._botNotice(bot.cookies);
+        if (msg) ui.notifications.warn(msg, { permanent: true });
+      } else if (answered) {
         ui.notifications.warn(LF('CacheFailed', { error: failure ?? '' }));
       } else if (!this._relayWarned) {
         this._relayWarned = true;
@@ -1057,6 +1065,19 @@ export class LMApp extends HandlebarsApp {
     if (scCopy) ui.notifications.info(L('PlayingSoundcloud'));
     this._logTrack(videoId, source.local ? 'helper' : 'server', { url, ms: Math.round(performance.now() - asked) });
     this._startFromFile(videoId, url, source);
+  }
+
+  /**
+   * Подсказка Мастеру, когда YouTube не дал скачать трек («подтвердите, что не бот»).
+   * cookies: дней файлу cookies.txt; null — файла нет; undefined — помощник
+   * старше 2.17.1 и не сказал. Не чаще раза в 5 минут; иначе null.
+   */
+  _botNotice(cookies, now = Date.now()) {
+    if (now - (this._botNoticeAt ?? -Infinity) < 5 * 60_000) return null;
+    this._botNoticeAt = now;
+    if (cookies === null) return L('BotCheckNoCookies');
+    if (cookies >= 7) return LF('BotCheckOldCookies', { days: cookies });
+    return L('BotCheck');
   }
 
   /** Играет готовый файл (из кэша или от ретранслятора) и рассылает игрокам. */
@@ -1328,7 +1349,8 @@ export class LMApp extends HandlebarsApp {
     this._errorHandling = true;
 
     const name = this.track?.displayTitle || this.track?.title || 'Unknown';
-    const msgs = { 150: L('ErrEmbed'), 101: L('ErrEmbed'), 100: L('ErrUnavailable') };
+    const embed = this._botFailed && this._botFailed === this.track?.id ? L('ErrEmbedBot') : L('ErrEmbed');
+    const msgs = { 150: embed, 101: embed, 100: L('ErrUnavailable') };
 
     // Инициализируем список пропущенных если нет
     if (!this._skippedIds) this._skippedIds = new Set();

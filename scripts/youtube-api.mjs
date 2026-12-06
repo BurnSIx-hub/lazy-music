@@ -13,7 +13,7 @@ export class YouTubeAPI {
     const res = await fetch(`${YT_BASE}/playlists?part=snippet,contentDetails&id=${playlistId}&key=${this.key}`);
     const data = await res.json();
     if (data.error) throw new Error(data.error.message);
-    if (!data.items?.length) throw new Error('Playlist not found or not public');
+    if (!data.items?.length) throw new Error(game.i18n.localize('LAZYMUSIC.ErrPlaylistNotFound'));
     return data.items[0];
   }
 

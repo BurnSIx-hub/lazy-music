@@ -90,7 +90,7 @@ export async function near(seed, limit = 40) {
 
 async function dz(path) {
   const json = await helper(`/api/deezer?path=${encodeURIComponent(path)}`);
-  if (json?.error) throw new Error(json.error.message || 'Deezer отказал');
+  if (json?.error) throw new Error(json.error.message || game.i18n.localize('LAZYMUSIC.ErrDeezer'));
   return json ?? {};
 }
 
