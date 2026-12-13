@@ -93,7 +93,7 @@
   "LAZYMUSIC.Settings.PhoneToken": "Phone code",
   "LAZYMUSIC.Settings.PhoneTokenHint": "Set in the “Pull from phone” dialog.",
   "LAZYMUSIC.FromPhone": "Pull from phone",
-  "LAZYMUSIC.PhoneHint": "In the phone app, turn on \"Share library with computer\", then enter the address and code shown there. Keep the app open.",
+  "LAZYMUSIC.PhoneHint": "In the phone app, turn on \"Share the library with the computer\", then enter the address and code shown there. Keep the app open.",
   "LAZYMUSIC.PhoneAddress": "Address",
   "LAZYMUSIC.PhoneToken": "Code",
   "LAZYMUSIC.PhoneTake": "Pull",

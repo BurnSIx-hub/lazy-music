@@ -93,7 +93,7 @@
   "LAZYMUSIC.Settings.PhoneToken": "Код телефона",
   "LAZYMUSIC.Settings.PhoneTokenHint": "Задаётся в окне «Забрать с телефона».",
   "LAZYMUSIC.FromPhone": "Забрать с телефона",
-  "LAZYMUSIC.PhoneHint": "Включите в приложении на телефоне «Отдавать библиотеку компьютеру» и введите отсюда адрес и код. Не закрывайте приложение.",
+  "LAZYMUSIC.PhoneHint": "Включите в приложении на телефоне «Отдавать библиотеку компьютеру» и введите здесь адрес и код, которые оно покажет. Не закрывайте приложение.",
   "LAZYMUSIC.PhoneAddress": "Адрес",
   "LAZYMUSIC.PhoneToken": "Код",
   "LAZYMUSIC.PhoneTake": "Забрать",
