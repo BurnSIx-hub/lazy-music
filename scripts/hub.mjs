@@ -108,6 +108,17 @@ export const LMHub = {
       || (current.some(p => p.tracks.length) && !next.length);
   },
 
+  /**
+   * Хранилище не читается — сводки нет, а следующая (после перезагрузки)
+   * пойдёт как в первый раз: центр только сложит. Иначе всё, что за это
+   * время перезаписало битое, уехало бы на ПК и телефон удалением.
+   */
+  _unreadable() {
+    if (!LMSettings.broken) return false;
+    localStorage.setItem(APPLIED_KEY, '0');
+    return true;
+  },
+
   /** Спросить Мастера; true — удалить. Подменяется в самопроверке. */
   ask: null,
 
@@ -169,10 +180,13 @@ export const LMHub = {
   async sync(reason) {
     // Правка во время сводки не теряется: эта закончится — пойдёт ещё одна
     if (this.busy) { this._again = true; return false; }
-    if (!this.enabled()) return false;
+    if (!this.enabled()) { this._unreadable(); return false; }
     this.busy = true;
     try {
       const library = this.snapshot();
+      // Битым хранилище обычно оказывается при первом же чтении — здесь,
+      // а не в enabled(): пустое уехало бы на ПК как «всё удалено»
+      if (this._unreadable()) return false;
       const before = JSON.stringify(library);
       let res;
       try {

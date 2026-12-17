@@ -31,6 +31,22 @@ const r2 = (x) => Math.round(x * 100) / 100;
 /** Громкость: итоговая, ползунок «Музыка» Foundry, громкость Мастера. 0 — не услышит. */
 const _vol = () => ({ vol: r2(Math.min(1, foundryVol * gmVol)), fv: r2(foundryVol), gv: r2(gmVol), tg: r2(trackGain) });
 
+/**
+ * Номер последнего «играй файл». Файл открывается не сразу: пока он грузится,
+ * могут прийти «пауза», «стоп», другой трек или YouTube — тогда старый запуск
+ * уже ничего не включает.
+ */
+let streamSeq = 0;
+/** Ждём щелчка или клавиши, чтобы запустить заблокированный автоплеем звук. */
+let unblock = null;
+
+function _dropUnblock() {
+  if (!unblock) return;
+  document.removeEventListener('click', unblock);
+  document.removeEventListener('keydown', unblock);
+  unblock = null;
+}
+
 /** Последняя команда «играй»: заиграло ли и через сколько. */
 let cmd = null;
 const _id = () => window._lmCurrentTrack?.videoId || window._lmCurrentTrack?.id || null;
@@ -161,6 +177,7 @@ export class PlayerReceiver {
   static pause() {
     LMLog.report('got', { a: 'pause', id: _id() });
     PlayerReceiver._intentionalPause = true;
+    _dropUnblock();
     if (mode === 'stream') audioEl?.pause();
     else ytPlayer?.pauseVideo?.();
     if (!game.user.isGM) LMMini.setPlaying(false);
@@ -170,6 +187,8 @@ export class PlayerReceiver {
     if (_id()) LMLog.report('got', { a: 'stop', id: _id() });
     cmd = null;
     PlayerReceiver._intentionalPause = true;
+    streamSeq++;
+    _dropUnblock();
     PlayerReceiver._stopWatchdog();
     ytPlayer?.stopVideo?.();
     if (audioEl) { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); }
@@ -187,6 +206,8 @@ export class PlayerReceiver {
 
   static _playStream(url, position = 0, autoplay = true) {
     mode = 'stream';
+    const seq = ++streamSeq;
+    _dropUnblock();
     ytPlayer?.stopVideo?.();   // глушим YouTube, если играл
 
     // Путь может быть относительным (lazy-music-cache/…) — тогда каждый
@@ -195,9 +216,11 @@ export class PlayerReceiver {
 
     const a = _getAudio();
     const start = () => {
+      // Пока файл открывался, пришли пауза, стоп, другой трек или YouTube
+      if (seq !== streamSeq || mode !== 'stream') return;
       try { a.currentTime = position; } catch {}
       _applyAudioVol();
-      if (!autoplay) {
+      if (!autoplay || PlayerReceiver._intentionalPause) {
         a.pause();
         PlayerReceiver._stopWatchdog();
         return;
@@ -207,14 +230,20 @@ export class PlayerReceiver {
         console.warn('Lazy Music | autoplay blocked, waiting for user gesture:', e?.message);
         // NotAllowedError — не было щелчка по странице; AbortError — сменили трек
         if (e?.name !== 'AbortError') LMLog.report('blocked', { id: _id(), mode: 'stream', err: e?.name || String(e) });
+        // Уже играет другое или Мастер успел поставить паузу — ждать нечего
+        if (seq !== streamSeq || mode !== 'stream' || PlayerReceiver._intentionalPause) return;
         const blockedAt = performance.now();
         const resume = () => {
+          _dropUnblock();
+          if (seq !== streamSeq || mode !== 'stream' || PlayerReceiver._intentionalPause) return;
           a.play()
             .then(() => LMLog.report('unblocked', { id: _id(), ms: Math.round(performance.now() - blockedAt) }))
             .catch(() => {});
         };
-        document.addEventListener('click',   resume, { once: true });
-        document.addEventListener('keydown', resume, { once: true });
+        _dropUnblock();
+        unblock = resume;
+        document.addEventListener('click',   resume);
+        document.addEventListener('keydown', resume);
       });
       PlayerReceiver._startWatchdog();
     };
@@ -233,6 +262,7 @@ export class PlayerReceiver {
   static _playYouTube(videoId, position = 0, autoplay = true) {
     if (!videoId) { console.error('Lazy Music | No videoId!'); return; }
     mode = 'yt';
+    _dropUnblock();
     if (audioEl) audioEl.pause();   // глушим поток сервера, если играл
     console.log('Lazy Music | Client playing:', videoId);
 

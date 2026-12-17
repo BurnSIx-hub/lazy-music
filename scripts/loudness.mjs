@@ -145,11 +145,15 @@ export const LMLoudness = {
   },
 
   _pending: null,
+  /** Пачка, которая сейчас пишется в мир: настройка обновится, когда ответит сервер. */
+  _writing: null,
   _timer: null,
 
   /** Пишем пачкой: при фоновом замере сотни треков не должны дёргать мир. */
   _save(id, entry) {
-    this._pending ??= { ...this._all() };
+    // Пока прежняя пачка в пути, настройка ещё старая — без неё следующая
+    // запись затёрла бы только что записанное
+    this._pending ??= { ...this._all(), ...this._writing };
     this._pending[id] = entry;
     clearTimeout(this._timer);
     this._timer = setTimeout(() => this.flush(), 3000);
@@ -160,10 +164,15 @@ export const LMLoudness = {
     const next = this._pending;
     this._pending = null;
     if (!next || !game.user.isGM) return;
-    await game.settings.set(MODULE_ID, 'loudness', next);
+    this._writing = next;
+    try {
+      await game.settings.set(MODULE_ID, 'loudness', next);
+    } finally {
+      if (this._writing === next) this._writing = null;
+    }
   },
 
-  _read(id) { return this._pending?.[id] ?? this.get(id); },
+  _read(id) { return this._pending?.[id] ?? this._writing?.[id] ?? this.get(id); },
 
   setLoudness(id, l) {
     const e = this._read(id) ?? {};

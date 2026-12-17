@@ -301,6 +301,52 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   emitted.length = 0;
 }
 
+// 8¾. Игрок: файл ещё грузится, а уже пришли пауза или YouTube; автоплей
+// заблокирован, Мастер поставил паузу — щелчок игрока звук не включает
+{
+  const fire = (a, e) => (a.l[e] ?? []).forEach(f => f());
+  const doc = {};
+  const { addEventListener: add0, removeEventListener: rm0 } = document;
+  document.addEventListener = (e, f) => (doc[e] ??= []).push(f);
+  document.removeEventListener = (e, f) => { doc[e] = (doc[e] ?? []).filter(x => x !== f); };
+  const press = async e => { for (const f of [...(doc[e] ?? [])]) f(); await sleep(5); };
+  game.user = users.get('p1');
+  PlayerReceiver.play({ videoId: 'r1', streamUrl: 'lazy-music-cache/r1.m4a' }, { showBanner: false });
+  const audio = lastAudio;
+  PlayerReceiver.pause();
+  fire(audio, 'loadedmetadata');
+  await sleep(5);
+  ok(audio.paused, 'игрок: пауза до загрузки файла — файл не заиграл');
+  PlayerReceiver.play({ videoId: 'r2', streamUrl: 'lazy-music-cache/r2.m4a' }, { showBanner: false });
+  globalThis.YT = { Player: class { constructor() {} } };
+  PlayerReceiver.play({ videoId: 'r3', source: 'youtube' }, { showBanner: false });
+  fire(audio, 'loadedmetadata');
+  await sleep(5);
+  ok(audio.paused, 'игрок: переключили на YouTube до загрузки файла — файл не заиграл');
+  delete globalThis.YT;
+  const realPlay = FakeAudio.prototype.play;
+  FakeAudio.prototype.play = function () { return Promise.reject(Object.assign(new Error('нет жеста'), { name: 'NotAllowedError' })); };
+  PlayerReceiver.play({ videoId: 'r4', streamUrl: 'lazy-music-cache/r4.m4a' }, { showBanner: false });
+  fire(audio, 'loadedmetadata');
+  await sleep(5);
+  FakeAudio.prototype.play = realPlay;
+  await press('click');
+  ok(!audio.paused && !(doc.keydown ?? []).length, 'игрок: щелчок запускает заблокированное, ожидание клавиши снято');
+  audio.paused = true;
+  FakeAudio.prototype.play = function () { return Promise.reject(Object.assign(new Error('нет жеста'), { name: 'NotAllowedError' })); };
+  PlayerReceiver.play({ videoId: 'r5', streamUrl: 'lazy-music-cache/r5.m4a' }, { showBanner: false });
+  fire(audio, 'loadedmetadata');
+  await sleep(5);
+  FakeAudio.prototype.play = realPlay;
+  PlayerReceiver.pause();
+  await press('keydown'); await press('click');
+  ok(audio.paused, 'игрок: Мастер поставил паузу — клавиша и щелчок звук не включают');
+  PlayerReceiver.stop();
+  document.addEventListener = add0; document.removeEventListener = rm0;
+  game.user = users.get('gm1');
+  emitted.length = 0;
+}
+
 // 9. Сокет: второй Мастер слушает, ведущий — нет
 {
   const got = [];
@@ -443,6 +489,21 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   ok(await LMHub.sync('тест') === false && calls === 0, 'с битым хранилищем сводки нет');
   LMSettings.broken = false;
   localStorage.removeItem('lazy-music-custom-playlists-bad');
+}
+
+// 14½. Хранилище битое, и первое чтение — в самой сводке (как после
+// перезагрузки): пустое на ПК не уходит, следующая сводка — как в первый раз
+{
+  LMSettings.broken = false;
+  localStorage.setItem('lazy-music-custom-playlists', '{битое');
+  localStorage.setItem('lazy-music-hub-applied', '4');
+  let calls = 0;
+  fetchImpl = async () => { calls++; throw new Error('не должно'); };
+  ok(await LMHub.sync('тест') === false && calls === 0, 'битое при первом чтении — сводки нет');
+  ok(localStorage.getItem('lazy-music-hub-applied') === '0', 'битое — следующая сводка без базы, центр только сложит');
+  LMSettings.broken = false;
+  localStorage.removeItem('lazy-music-custom-playlists-bad');
+  localStorage.removeItem('lazy-music-custom-playlists');
 }
 
 // 15. Сводка уносит много разом — спросить; «Оставить» — свестись заново с нуля

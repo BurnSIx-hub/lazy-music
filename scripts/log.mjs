@@ -27,7 +27,8 @@ const QUIET_MS = 30_000;                // одинаковое подряд —
 function clean(data) {
   const out = {};
   for (const [k, v] of Object.entries(data ?? {}).slice(0, 16)) {
-    if (k === 'k' || k === 't' || k === 'u' || v === undefined) continue;
+    // k, t, u, gm — служебные поля записи: игрок не должен подписаться Мастером (★)
+    if (k === 'k' || k === 't' || k === 'u' || k === 'gm' || v === undefined) continue;
     if (typeof v === 'number' || typeof v === 'boolean' || v === null) out[k.slice(0, 16)] = v;
     else out[k.slice(0, 16)] = String(v).slice(0, 300);
   }

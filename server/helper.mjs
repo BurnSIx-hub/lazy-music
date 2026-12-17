@@ -688,6 +688,10 @@ async function handler(req) {
   const id = u.searchParams.get('id') ?? '';
   const origin = req.headers.get('origin');
 
+  // Чужой сайт, переведший своё имя на 127.0.0.1 (DNS rebinding), шлёт GET
+  // как «same-origin» и без Origin — его выдаёт имя в Host (оно же в req.url)
+  if (!localHosts().has(u.hostname.replace(/^\[|\]$/g, ''))) return json({ error: 'host not allowed' }, 403);
+
   // The helper is a local desktop companion. Do not expose its download and
   // cache-management endpoints to arbitrary websites opened in the GM browser.
   // Без Origin браузер шлёт простые запросы чужих страниц (<img src>,

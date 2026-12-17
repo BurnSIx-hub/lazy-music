@@ -62,7 +62,10 @@ export const LMOffline = {
     this.kick();
   },
 
-  /** Все треки отмеченных плейлистов. Удалённый свой плейлист забывается. */
+  /**
+   * Все треки отмеченных плейлистов. Удалённый свой плейлист забывается —
+   * но не при битом хранилище: там «списка нет» значит «не прочитали».
+   */
   tracks() {
     const map = this._read();
     const custom = LMSettings.getCustomPlaylists();
@@ -72,7 +75,7 @@ export const LMOffline = {
       let list = stored;
       if (id.startsWith('custom-')) {
         const pl = custom.find(p => p.id === id);
-        if (!pl) { delete map[id]; changed = true; continue; }
+        if (!pl) { if (!LMSettings.broken) { delete map[id]; changed = true; } continue; }
         list = pl.tracks;
       } else if (!LMSettings.getPlaylists().some(p => p.id === id)) {
         delete map[id]; changed = true; continue;
@@ -88,6 +91,9 @@ export const LMOffline = {
 
   /** Сказать помощнику, чего не стирать. false — помощника нет (или он старый). */
   async _keep() {
+    // Хранилище не читается — помощнику не говорим: укороченный список
+    // отдал бы скачанные плейлисты под чистку кэша
+    if (LMSettings.broken) return false;
     const ids = this.tracks().map(t => t.id);
     const key = ids.join(',');
     if (key === this._kept) return true;

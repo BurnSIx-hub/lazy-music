@@ -35,9 +35,11 @@ export class LMSocket {
 
     game.socket.on(SOCKET, (data, userId) => {
       if (!data || typeof data !== 'object') return;
-      // Отправителя называет сервер Foundry вторым аргументом; поле senderId
-      // пишет сам отправитель — игрок мог бы вписать туда id Мастера
-      const senderId = typeof userId === 'string' ? userId : data.senderId;
+      // Отправителя называет сервер Foundry вторым аргументом (v13+ — всегда);
+      // поле senderId пишет сам отправитель — игрок мог бы вписать туда id
+      // Мастера, поэтому без настоящего отправителя сообщение не принимаем
+      if (typeof userId !== 'string') return;
+      const senderId = userId;
       data = { ...data, senderId };
       const sender = game.users.get(senderId);
       if (!sender || sender.id === game.user.id) return;
