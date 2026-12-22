@@ -8,7 +8,6 @@ const MODULE_ID = 'lazy-music';
 const LS = {
   YT_KEY:       'lazy-music-youtube-api-key',
   YT_PLAYLISTS: 'lazy-music-playlists-youtube',
-  SYNC:         'lazy-music-sync-to-players',
   TRACK_NAMES:  'lazy-music-track-names',
   FAB_POS:      'lazy-music-fab-pos',
   SERVER_URL:   'lazy-music-server-url',
@@ -68,7 +67,10 @@ export class LMSettings {
         name,
         hint,
         scope, config, type, default: def,
-        onChange: (v) => this._lsSet(key, v)
+        onChange: (v) => {
+          this._lsSet(key, v);
+          if (key === 'syncToPlayers') Hooks.callAll('lazyMusicSync', v);
+        }
       });
     }
   }
@@ -101,7 +103,7 @@ export class LMSettings {
 
   static _lsKey(key) {
     return {
-      youtubeApiKey: LS.YT_KEY, syncToPlayers: LS.SYNC, serverUrl: LS.SERVER_URL,
+      youtubeApiKey: LS.YT_KEY, serverUrl: LS.SERVER_URL,
       phoneAddress: LS.PHONE_ADDR, phoneToken: LS.PHONE_TOKEN
     }[key];
   }
@@ -115,10 +117,7 @@ export class LMSettings {
     const k = this._lsKey(key);
     if (k) {
       const v = localStorage.getItem(k);
-      if (v !== null) {
-        if (key === 'syncToPlayers') return v === 'true';
-        return v;
-      }
+      if (v !== null) return v;
     }
     try { return game.settings.get(MODULE_ID, key); } catch { return null; }
   }
@@ -234,7 +233,10 @@ export class LMSettings {
 
   /** «Имя», а занято — «Имя (2)», «Имя (3)»… */
   static _uniqueName(name, taken) {
-    const base = String(name).trim().replace(/ \(\d+\)$/, '');
+    const whole = String(name).trim();
+    // «Лучшее (2024)» — имя, а не номер: свободное не трогаем
+    if (!taken.has(normName(whole))) return whole;
+    const base = whole.replace(/ \(\d+\)$/, '');
     if (!taken.has(normName(base))) return base;
     for (let n = 2; ; n++) {
       const next = `${base} (${n})`;

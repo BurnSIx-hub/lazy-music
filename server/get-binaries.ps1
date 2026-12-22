@@ -16,8 +16,10 @@ $deno  = Join-Path $bin 'deno.exe'
 try {
     if (-not (Test-Path $ytdlp)) {
         Write-Host 'Качаю yt-dlp.exe (~18 МБ)...'
-        curl.exe -L -sS --fail -o $ytdlp 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+        # Во временное имя: оборванная загрузка не должна сойти за готовый файл
+        curl.exe -L -sS --fail -o "$ytdlp.part" 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
         if ($LASTEXITCODE -ne 0) { throw 'не удалось скачать yt-dlp.exe' }
+        Move-Item "$ytdlp.part" $ytdlp -Force
     }
     if (-not (Test-Path $deno)) {
         Write-Host 'Качаю deno (~100 МБ, это надолго)...'

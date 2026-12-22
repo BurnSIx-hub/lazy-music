@@ -55,6 +55,8 @@ export const LMMini = {
     this.el = el;
 
     this._restorePos();
+    // Окно стало меньше — плашка не остаётся за краем; место в памяти прежнее
+    window.addEventListener('resize', () => this._restorePos());
     if (localStorage.getItem(LS_OPEN) === 'true') el.classList.add('open');
 
     // Диск: клик — свернуть/развернуть, зажать — перетащить
@@ -121,10 +123,7 @@ export const LMMini = {
       const move = (ev) => {
         if (Math.abs(ev.clientX - e.clientX) + Math.abs(ev.clientY - e.clientY) < 5 && !this._dragged) return;
         this._dragged = true;
-        const x = Math.max(0, Math.min(window.innerWidth  - 40, ev.clientX - offX));
-        const y = Math.max(0, Math.min(window.innerHeight - 40, ev.clientY - offY));
-        this.el.style.left = x + 'px';
-        this.el.style.top  = y + 'px';
+        this._place(ev.clientX - offX, ev.clientY - offY);
       };
       const up = (ev) => {
         handle.releasePointerCapture(ev.pointerId);
@@ -148,13 +147,17 @@ export const LMMini = {
     try {
       const pos = JSON.parse(localStorage.getItem(LS_POS) || 'null');
       if (pos?.left && pos?.top) {
-        this.el.style.left = pos.left;
-        this.el.style.top  = pos.top;
+        this._place(parseFloat(pos.left) || 0, parseFloat(pos.top) || 0);
         return;
       }
     } catch {}
     // По умолчанию — правый нижний угол, над хотбаром
-    this.el.style.left = (window.innerWidth - 300) + 'px';
-    this.el.style.top  = (window.innerHeight - 180) + 'px';
+    this._place(window.innerWidth - 300, window.innerHeight - 180);
+  },
+
+  /** Поставить плашку, не выпуская её за край окна. */
+  _place(x, y) {
+    this.el.style.left = Math.max(0, Math.min(window.innerWidth  - 40, x)) + 'px';
+    this.el.style.top  = Math.max(0, Math.min(window.innerHeight - 40, y)) + 'px';
   },
 };

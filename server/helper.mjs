@@ -23,7 +23,8 @@
  * Флаг --stay — не следить за процессом Foundry (для отладки).
  *
  * API:
- *   GET /api/ping                  → { ok: true }
+ *   GET /api/ping                  → { ok: true, v: "2.19.0", module: "…" }
+ *   POST /api/quit                 → { bye: true }   (место нужно помощнику новее, с 2.19.0)
  *   GET /api/yt/ensure?id=<vid>[&a=<исполнитель>&t=<название>]
  *                                  → { ready: true, url: "lazy-music-cache/<vid>.m4a" }
  *        YouTube просит подтвердить, что не бот, — копия с SoundCloud (с 2.15.0):
@@ -65,6 +66,11 @@ const CACHE_URL = 'lazy-music-cache';
 const CACHE     = `${DATA}\\${CACHE_URL}`;
 /** Кэш до 2.12.0 — внутри модуля; при старте переезжает в CACHE. */
 const OLD_CACHE = `${MODULE}\\cache`;
+
+const real = p => { try { return Deno.realPathSync(p); } catch { return p; } };
+/** Чей это помощник: версия и папка модуля, с которыми он запущен. */
+const ME = { v: '', module: real(MODULE) };
+try { ME.v = JSON.parse(Deno.readTextFileSync(`${MODULE}\\module.json`)).version ?? ''; } catch {}
 
 const CACHE_LIMIT_BYTES = 1.5 * 1024 ** 3;    // максимум кэша; старое удаляется
 const AUDIO_EXT = new Set(['.m4a', '.webm', '.opus', '.mp3', '.ogg', '.aac']);
@@ -123,16 +129,32 @@ function editOf(stem) {
 
 /**
  * Привести треки с правками в соответствие: `want` — { id: ключ }. Чего нет —
- * забрать у приложения, прежние правки и отменённые — стереть.
+ * забрать у приложения, прежние правки и отменённые — стереть. Стираем не
+ * сразу: у игроков прежний файл может ещё играть.
  */
+const EDIT_KEEP_MS = Number(argValue('--edit-keep')) || 20 * 60_000;
+let wanted = {};
+const leaving = new Set();
+
+function dropEdit(name, { id, key }) {
+  if (leaving.has(name)) return;
+  leaving.add(name);
+  setTimeout(() => {
+    leaving.delete(name);
+    if (wanted[id] === key) return; // правку вернули
+    try { Deno.removeSync(`${CACHE}\\${name}`); } catch {} // занят — при следующей сводке
+  }, EDIT_KEEP_MS);
+}
+
 async function syncEdits(want) {
+  wanted = want;
   const have = new Map();
   try {
     for (const e of [...Deno.readDirSync(CACHE)]) {
       const edit = e.isFile && audioName(e.name) ? editOf(stemOf(e.name)) : null;
       if (!edit) continue;
       if (want[edit.id] === edit.key) have.set(`${edit.id}~${edit.key}`, e.name);
-      else try { Deno.removeSync(`${CACHE}\\${e.name}`); } catch {} // играет прямо сейчас — в другой раз
+      else dropEdit(e.name, edit);
     }
   } catch {}
   for (const [id, key] of Object.entries(want)) {
@@ -404,10 +426,10 @@ async function runDpiCheck() {
     if (cookies) args.push('--cookies', cookies);
     if (proxy) args.push('--proxy', proxy, ...(m.mitm?.(proxy) ? ['--no-check-certificates'] : []));
     args.push(`https://www.youtube.com/watch?v=${CHECK_VIDEO}`);
-    const out = await new Deno.Command(YTDLP, {
+    const out = await killable(new Deno.Command(YTDLP, {
       args, env: { PATH: `${BIN};${Deno.env.get('PATH') ?? ''}` },
-      stdout: 'piped', stderr: 'piped', signal: AbortSignal.timeout(45_000),
-    }).output();
+      stdout: 'piped', stderr: 'piped',
+    }), AbortSignal.timeout(45_000));
     const dec = new TextDecoder('utf-8');
     const url = dec.decode(out.stdout).trim().split(/\s+/).find(l => l.startsWith('https://'));
     if (!out.success || !url) throw new Error(dec.decode(out.stderr).trim().split('\n').pop() || 'yt-dlp не дал ссылку');
@@ -473,6 +495,23 @@ async function soundcloud(id, who) {
   }
   log(`ℹ️ ${id}: на SoundCloud не нашёлся`);
   return null;
+}
+
+/**
+ * Запуск, который можно оборвать целиком. yt-dlp.exe — распаковщик: настоящая
+ * программа и её deno.exe — дочерние, и без /T они качали бы дальше.
+ */
+async function killable(command, signal = null) {
+  const child = command.spawn();
+  const kill = async () => {
+    try {
+      const { success } = await new Deno.Command('taskkill', { args: ['/PID', String(child.pid), '/T', '/F'], stdout: 'null', stderr: 'null' }).output();
+      if (success) return;
+    } catch {}
+    try { child.kill(); } catch {}
+  };
+  if (signal?.aborted) kill(); else signal?.addEventListener('abort', kill, { once: true });
+  try { return await child.output(); } finally { signal?.removeEventListener('abort', kill); }
 }
 
 async function runYtdlp(args) {
@@ -583,15 +622,13 @@ async function ytdlp(id, fast, net = null) {
   args.push(`https://www.youtube.com/watch?v=${id}`);
 
   log(`⏬ Качаю с YouTube: ${id}${cookies ? '' : ' (без cookies!)'}${net?.proxy ? ' — через обход' : ''}`);
-  const out = await new Deno.Command(YTDLP, {
+  const out = await killable(new Deno.Command(YTDLP, {
     args,
     // bin/ добавляем в PATH — там лежит deno.exe, нужный yt-dlp
     // для расшифровки ссылок YouTube (EJS challenge)
     env: { PATH: `${BIN};${Deno.env.get('PATH') ?? ''}` },
     stdout: 'piped', stderr: 'piped',
-    // Сторож обхода обрывает yt-dlp, если через прокси идёт слишком медленно
-    ...(net?.signal ? { signal: net.signal } : {}),
-  }).output().catch(e => { if (net?.signal?.aborted) return null; throw e; });
+  }), net?.signal); // сторож обхода обрывает yt-dlp, если через прокси идёт слишком медленно
 
   if (net?.signal?.aborted) {
     // Оборванный на середине файл yt-dlp оставляет как .part — убрать
@@ -769,7 +806,14 @@ async function handler(req) {
   // Настройка модуля «Обход замедления YouTube» приезжает с каждым скачиванием
   if (u.searchParams.has('dpi')) setDpi(u.searchParams.get('dpi') === '1');
 
-  if (u.pathname === '/api/ping') return json({ ok: true }, 200, origin);
+  if (u.pathname === '/api/ping') return json({ ok: true, ...ME }, 200, origin);
+
+  if (u.pathname === '/api/quit') {
+    if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, origin);
+    log('🔁 Уступаю место помощнику из обновлённого модуля.');
+    setTimeout(() => Deno.exit(0), 100);
+    return json({ bye: true }, 200, origin);
+  }
 
   if (u.pathname === '/api/yt/ensure') {
     if (!ID_RE.test(id)) return json({ ready: false, error: 'Некорректный ID видео', code: 'badid' }, 400, origin);
@@ -1075,18 +1119,44 @@ function startWatchdog() {
 
 // ── Старт ────────────────────────────────────────────────────────────────────
 
-try {
-  Deno.serve({
-    hostname: '127.0.0.1',
-    port: PORT,
-    onListen: () => log(`🎵 Lazy Music helper запущен на 127.0.0.1:${PORT}`),
-  }, handler);
-} catch (e) {
-  if (e instanceof Deno.errors.AddrInUse) {
-    console.log('Помощник уже запущен — выходим.');
-    Deno.exit(0);
+/**
+ * Порт занят. Там такой же помощник — выходим; прежней версии или от другой
+ * папки данных — просим уйти: Foundry, закрытый и открытый сразу после
+ * обновления модуля, иначе остался бы со старым.
+ */
+async function takeOver() {
+  const base = `http://127.0.0.1:${PORT}/api`;
+  const it = await fetch(`${base}/ping`, { signal: AbortSignal.timeout(3000) }).then(r => r.json()).catch(() => null);
+  if (!it?.ok) { log(`⛔ Порт ${PORT} занят другой программой — выхожу.`); return false; }
+  if (it.v === ME.v && it.module === ME.module) { console.log('Помощник уже запущен — выходим.'); return false; }
+  log(`🔁 Работает помощник ${it.v || 'до 2.19.0'} — меняю на ${ME.v}`);
+  if (it.v !== undefined) {
+    await fetch(`${base}/quit`, { method: 'POST', signal: AbortSignal.timeout(3000) }).then(r => r.body?.cancel()).catch(() => {});
+    return true;
   }
-  throw e;
+  // До 2.19.0 просить было некого. Трогаем только свой же deno.exe — по полному пути
+  const mine = Deno.execPath().replaceAll("'", "''");
+  await new Deno.Command('powershell', {
+    args: ['-NoProfile', '-Command', `Get-Process deno | Where-Object { $_.Path -eq '${mine}' -and $_.Id -ne ${Deno.pid} } | Stop-Process -Force`],
+    stdout: 'null', stderr: 'null',
+  }).output().catch(() => {});
+  return true;
+}
+
+for (let i = 0; ; i++) {
+  try {
+    Deno.serve({
+      hostname: '127.0.0.1',
+      port: PORT,
+      onListen: () => log(`🎵 Lazy Music helper запущен на 127.0.0.1:${PORT}`),
+    }, handler);
+    break;
+  } catch (e) {
+    if (!(e instanceof Deno.errors.AddrInUse)) throw e;
+    if (i === 0 && !await takeOver()) Deno.exit(0);
+    if (i >= 40) { log('⛔ Прежний помощник не ушёл — выхожу.'); Deno.exit(0); }
+    await new Promise(r => setTimeout(r, 250));
+  }
 }
 
 if (!Deno.args.includes('--stay')) startWatchdog();

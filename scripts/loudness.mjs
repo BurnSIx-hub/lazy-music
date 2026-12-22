@@ -154,6 +154,9 @@ export const LMLoudness = {
     // Пока прежняя пачка в пути, настройка ещё старая — без неё следующая
     // запись затёрла бы только что записанное
     this._pending ??= { ...this._all(), ...this._writing };
+    // Трек с правками — «id~ключ»: прежние версии правки больше не нужны
+    const at = id.indexOf('~');
+    if (at > 0) for (const k of Object.keys(this._pending)) if (k !== id && k.startsWith(id.slice(0, at + 1))) delete this._pending[k];
     this._pending[id] = entry;
     clearTimeout(this._timer);
     this._timer = setTimeout(() => this.flush(), 3000);

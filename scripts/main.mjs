@@ -52,6 +52,16 @@ Hooks.once('ready', () => {
     isLeading: () => !!LMApp._instance?.track
   });
 
+  // Музыку вёл этот Мастер, но страница загрузилась заново: петля у игроков
+  // крутилась бы без него часами
+  if (game.user.isGM) LMSocket.emit('gone');
+  Hooks.on('userConnected', (user, connected) => {
+    const ours = () => LMSocket.leader === user.id && PlayerReceiver.looping();
+    if (connected || !ours()) return;
+    // Минута — на случай, если это просто моргнула связь
+    setTimeout(() => { if (ours() && !game.users.get(user.id)?.active) PlayerReceiver.stop(); }, 60_000);
+  });
+
   // Журнал у Мастера (log.mjs): кто с каким браузером пришёл, кто ушёл,
   // раз в минуту — что играет у каждого
   LMLog.report('hello', { v: game.modules.get('lazy-music')?.version, br: PlayerReceiver.browser() });
@@ -75,6 +85,7 @@ Hooks.once('ready', () => {
     // Не запущено — молча пропускается
     Hooks.on('lazyMusicLibrarySynced', change => LMApp._instance?._afterLibrarySync(change));
     Hooks.on('lazyMusicEdits', () => LMApp._instance?.render(false));
+    Hooks.on('lazyMusicSync', on => LMApp._instance?._syncChanged(on));
     LMHub.start();
 
     // Плейлисты, отмеченные «скачать», — докачать

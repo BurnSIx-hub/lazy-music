@@ -19,6 +19,7 @@
   "LAZYMUSIC.RemoveFromPlaylist": "Remove from playlist",
   "LAZYMUSIC.AddToCustom": "Add to my playlist",
   "LAZYMUSIC.Loading": "Loading…",
+  "LAZYMUSIC.PlaylistEmpty": "This playlist is empty",
   "LAZYMUSIC.ChoosePlaylist": "Pick a playlist or search for tracks",
   "LAZYMUSIC.NothingPlaying": "Nothing is playing",
   "LAZYMUSIC.Shuffle": "Shuffle",

@@ -5,12 +5,12 @@
 
 import { LMMini } from './mini-player.mjs';
 import { LMLog } from './log.mjs';
+import { LMSocket } from './socket.mjs';
 import { loopTape, loopAt } from './edits.mjs';
 
 // Громкость: итоговая = foundryVol * gmVol
 let ytPlayer    = null;
 let ytReady     = false;  // методы у YT.Player появляются только к onReady
-let ytPending   = null;   // команда, пришедшая до onReady
 let audioEl    = null;   // HTML5 Audio — поток с нашего сервера (обход ошибки 150)
 let mode        = 'yt';   // 'yt' | 'stream' — что сейчас играет
 let foundryVol  = 1.0;
@@ -40,6 +40,30 @@ const _vol = () => ({ vol: r2(Math.min(1, foundryVol * gmVol)), fv: r2(foundryVo
 let streamSeq = 0;
 /** Петля играющего трека (edits.mjs) или null. */
 let loop = null;
+/** Файл ещё открывается: в <audio> пока прежний трек. */
+let opening = false;
+
+/**
+ * Чего хочет Мастер: какой трек, где он сейчас и играет ли. Файл и плеер
+ * YouTube открываются не сразу; пауза и перемотка, пришедшие за это время,
+ * меняют это место, а открывшийся плеер встаёт по нему.
+ */
+let aim = null;
+
+/** Секунда трека у Мастера прямо сейчас. */
+function _aimPos() {
+  if (!aim) return 0;
+  const late = aim.run ? (performance.now() - aim.at) / 1000 : 0;
+  // Начало трека не проглатываем: чуть отстать лучше, чем потерять первые ноты
+  return aim.pos || late > 3 ? aim.pos + late : 0;
+}
+
+function _moveAim(pos, run = aim?.run) {
+  if (aim) aim = { ...aim, pos: Math.max(0, Number(pos) || 0), at: performance.now(), run };
+}
+
+/** Файл, про который Мастера уже переспросили: второй раз тот же — не спрашиваем. */
+let askedAbout = null;
 /** Ждём щелчка или клавиши, чтобы запустить заблокированный автоплеем звук. */
 let unblock = null;
 
@@ -70,13 +94,21 @@ function _getAudio() {
         LMLog.report('stall', { id: _id(), mode: 'stream', ms: Math.round(performance.now() - waitAt) });
       }
       waitAt = 0;
+      askedAbout = null;
       if (mode === 'stream') _reportPlaying();
     });
     audioEl.addEventListener('waiting', () => { waitAt = performance.now(); });
     audioEl.addEventListener('error', () => {
       if (!audioEl.getAttribute('src')) return; // сами сняли src при «стоп»
       // 2 — сеть, 3 — не разобрал, 4 — не открылся (часто 404: файла нет у Foundry)
-      LMLog.report('error', { id: _id(), mode: 'stream', code: audioEl.error?.code, msg: audioEl.error?.message, src: audioEl.getAttribute('src') });
+      const src = audioEl.getAttribute('src');
+      LMLog.report('error', { id: _id(), mode: 'stream', code: audioEl.error?.code, msg: audioEl.error?.message, src });
+      // Файл могли переименовать или пересобрать — у Мастера уже новый адрес
+      if (askedAbout === src) return;
+      askedAbout = src;
+      setTimeout(() => {
+        if (mode === 'stream' && _id() && audioEl.getAttribute('src') === src) LMSocket.requestState();
+      }, 1500);
     });
   }
   return audioEl;
@@ -149,11 +181,14 @@ export class PlayerReceiver {
     });
 
     trackGain = payload.streamUrl ? Math.max(0, Math.min(1, Number(payload.gain) || 1)) : 1;
+    // Громкость Мастера — с каждым «играй»: кто вошёл в тишине, её ещё не знает
+    if (typeof payload.gmVolume === 'number') PlayerReceiver.setGMVolume(payload.gmVolume);
+    aim = { id, pos: Math.max(0, Number(payload.position) || 0), at: performance.now(), run: autoplay };
     if (payload.streamUrl) {
       // Аудио с нашего сервера — без YouTube-iframe, ошибки 150 не бывает
-      PlayerReceiver._playStream(payload.streamUrl, payload.position || 0, autoplay, payload.loop ?? null);
+      PlayerReceiver._playStream(payload.streamUrl, payload.loop ?? null);
     } else if (payload.source === 'youtube') {
-      PlayerReceiver._playYouTube(payload.videoId || payload.id, payload.position || 0, autoplay);
+      PlayerReceiver._playYouTube(id);
     }
 
     if (showBanner) PlayerReceiver._showBanner(payload);
@@ -180,6 +215,7 @@ export class PlayerReceiver {
   static pause() {
     LMLog.report('got', { a: 'pause', id: _id() });
     PlayerReceiver._intentionalPause = true;
+    _moveAim(_aimPos(), false);
     _dropUnblock();
     if (mode === 'stream') audioEl?.pause();
     else ytPlayer?.pauseVideo?.();
@@ -191,6 +227,9 @@ export class PlayerReceiver {
     cmd = null;
     PlayerReceiver._intentionalPause = true;
     streamSeq++;
+    aim = null;
+    loop = null;
+    opening = false;
     _dropUnblock();
     PlayerReceiver._stopWatchdog();
     ytPlayer?.stopVideo?.();
@@ -201,17 +240,30 @@ export class PlayerReceiver {
   }
 
   static seek(position) {
-    if (mode === 'stream') { if (audioEl) try { audioEl.currentTime = position; } catch {} }
-    else ytPlayer?.seekTo?.(position, true);
+    if (!aim) return;
+    _moveAim(position);
+    if (mode === 'stream') {
+      if (audioEl && !opening) try { audioEl.currentTime = position; } catch {}
+    } else if (ytReady) {
+      // Ролик заряжен, но не запускался: seekTo включил бы его посреди паузы
+      if (!aim.run && ytPlayer.getPlayerState?.() === 5) PlayerReceiver._startYouTube();
+      else ytPlayer.seekTo?.(position, true);
+    }
   }
+
+  /** Играет петля: сама она не кончится. */
+  static looping() { return mode === 'stream' && !!loop && !!_id(); }
 
   // ── Поток с нашего сервера ────────────────────────────────────────────────
 
-  static _playStream(url, position = 0, autoplay = true, circle = null) {
+  static _playStream(url, circle = null) {
     mode = 'stream';
     loop = circle;
+    opening = true;
     const seq = ++streamSeq;
     _dropUnblock();
+    // Сторож прежнего трека поднял бы его, пока открывается новый
+    PlayerReceiver._stopWatchdog();
     ytPlayer?.stopVideo?.();   // глушим YouTube, если играл
 
     // Путь может быть относительным (lazy-music-cache/…) — тогда каждый
@@ -221,26 +273,26 @@ export class PlayerReceiver {
     const a = _getAudio();
     if (circle) {
       // Прежний трек доигрывать незачем: у Мастера уже новый
-      if (!a.src.startsWith('blob:')) a.pause();
+      a.pause();
       loopTape(url, circle).catch(e => {
         console.warn('Lazy Music | петля не развернулась, играю файл как есть:', e?.message ?? e);
         return url;
-      }).then(src => { if (seq === streamSeq && mode === 'stream') PlayerReceiver._open(a, src, position, autoplay, seq, true); });
+      }).then(src => { if (seq === streamSeq && mode === 'stream') PlayerReceiver._open(a, src, seq, true); });
       return;
     }
-    PlayerReceiver._open(a, url, position, autoplay, seq, false);
+    PlayerReceiver._open(a, url, seq, false);
   }
 
-  static _open(a, url, position, autoplay, seq, circle) {
+  static _open(a, url, seq, circle) {
     a.loop = circle;
     const start = () => {
       // Пока файл открывался, пришли пауза, стоп, другой трек или YouTube
       if (seq !== streamSeq || mode !== 'stream') return;
-      try { a.currentTime = position; } catch {}
+      opening = false;
+      try { a.currentTime = _aimPos(); } catch {}
       _applyAudioVol();
-      if (!autoplay || PlayerReceiver._intentionalPause) {
+      if (PlayerReceiver._intentionalPause) {
         a.pause();
-        PlayerReceiver._stopWatchdog();
         return;
       }
       a.play().catch((e) => {
@@ -254,6 +306,8 @@ export class PlayerReceiver {
         const resume = () => {
           _dropUnblock();
           if (seq !== streamSeq || mode !== 'stream' || PlayerReceiver._intentionalPause) return;
+          // Пока ждали щелчка, у Мастера трек ушёл дальше
+          try { a.currentTime = _aimPos(); } catch {}
           a.play()
             .then(() => LMLog.report('unblocked', { id: _id(), ms: Math.round(performance.now() - blockedAt) }))
             .catch(() => {});
@@ -277,10 +331,12 @@ export class PlayerReceiver {
 
   // ── YouTube — точная копия рабочей v14 ───────────────────────────────────
 
-  static _playYouTube(videoId, position = 0, autoplay = true) {
+  static _playYouTube(videoId) {
     if (!videoId) { console.error('Lazy Music | No videoId!'); return; }
     mode = 'yt';
+    opening = false;
     _dropUnblock();
+    PlayerReceiver._stopWatchdog();
     if (audioEl) audioEl.pause();   // глушим поток сервера, если играл
     console.log('Lazy Music | Client playing:', videoId);
 
@@ -293,44 +349,44 @@ export class PlayerReceiver {
     }
 
     const startPlay = () => {
-      // Плеер создан, но ещё не готов: его методов пока нет. Запоминаем
-      // последнюю команду — onReady исполнит её
-      if (ytPlayer && !ytReady) { ytPending = { videoId, position, autoplay }; return; }
+      // Пока грузился сам YouTube, могли прийти «стоп» или трек из файла
+      if (mode !== 'yt' || !aim) return;
       if (ytPlayer) {
-        const method = autoplay ? 'loadVideoById' : 'cueVideoById';
-        ytPlayer[method]?.({ videoId, startSeconds: Math.floor(position) });
-        ytPlayer.setVolume?.(_effectiveVol());
+        // Создан, но ещё не готов: методов пока нет — onReady встанет по aim
+        if (ytReady) PlayerReceiver._startYouTube();
       } else {
+        const first = aim.id, from = Math.floor(_aimPos());
         ytPlayer = new YT.Player(containerId, {
-          width: '1', height: '1', videoId,
-          playerVars: { autoplay: autoplay ? 1 : 0, start: Math.floor(position), controls: 0, disablekb: 1, fs: 0, rel: 0 },
+          width: '1', height: '1', videoId: first,
+          playerVars: { autoplay: aim.run ? 1 : 0, start: from, controls: 0, disablekb: 1, fs: 0, rel: 0 },
           events: {
             onReady: (e) => {
               ytReady = true;
-              const want = ytPending ?? { videoId, position, autoplay };
-              ytPending = null;
-              e.target.setVolume(_effectiveVol());
-              // Пока плеер грузился, могли прийти «стоп» или трек из файла
-              if (mode !== 'yt' || !window._lmCurrentTrack) return;
-              if (want.autoplay) {
-                if (want.videoId === videoId && want.position === position) e.target.playVideo();
-                else e.target.loadVideoById({ videoId: want.videoId, startSeconds: Math.floor(want.position) });
-              } else e.target.cueVideoById({ videoId: want.videoId, startSeconds: Math.floor(want.position) });
               window._lmYTPlayer = ytPlayer;
-              if (want.autoplay) PlayerReceiver._startWatchdog();
+              e.target.setVolume(_effectiveVol());
+              // Уже не нужен — а с autoplay он заиграл бы и сам
+              if (mode !== 'yt' || !aim) { e.target.stopVideo?.(); return; }
+              if (aim.run && aim.id === first && Math.abs(_aimPos() - from) < 5) {
+                e.target.playVideo();
+                PlayerReceiver._startWatchdog();
+              } else PlayerReceiver._startYouTube();
             },
             onStateChange: (e) => {
-              if (e.data === 1 && mode === 'yt') _reportPlaying();
+              if (mode !== 'yt') return;
+              if (e.data === 1) _reportPlaying();
               // PAUSED=2, ENDED=0
               if (e.data === 2 && !PlayerReceiver._intentionalPause) {
                 // Браузер поставил на паузу сам — возобновляем
                 setTimeout(() => {
+                  if (mode !== 'yt' || PlayerReceiver._intentionalPause) return;
                   try { ytPlayer?.playVideo?.(); } catch {}
                 }, 200);
               }
             },
             onError: (e) => {
               console.error('Lazy Music | YT error:', e.data);
+              // Ролик не заиграет, сколько его ни поднимай
+              PlayerReceiver._stopWatchdog();
               // 150/101 — владелец запретил встраивание, 100 — ролика нет, 2 — плохой id, 5 — HTML5
               LMLog.report('error', { id: _id(), mode: 'yt', code: e.data });
             }
@@ -351,6 +407,14 @@ export class PlayerReceiver {
       const prev = window.onYouTubeIframeAPIReady;
       window.onYouTubeIframeAPIReady = () => { if (prev) prev(); startPlay(); };
     }
+  }
+
+  /** Готовому плееру YouTube — трек и место, которых хочет Мастер. */
+  static _startYouTube() {
+    const at = { videoId: aim.id, startSeconds: Math.floor(_aimPos()) };
+    if (aim.run) { ytPlayer.loadVideoById?.(at); PlayerReceiver._startWatchdog(); }
+    else { ytPlayer.cueVideoById?.(at); PlayerReceiver._stopWatchdog(); }
+    ytPlayer.setVolume?.(_effectiveVol());
   }
 
   // ── Banner ────────────────────────────────────────────────────────────────

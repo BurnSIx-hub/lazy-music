@@ -19,6 +19,7 @@
   "LAZYMUSIC.RemoveFromPlaylist": "Убрать из плейлиста",
   "LAZYMUSIC.AddToCustom": "Добавить в свой плейлист",
   "LAZYMUSIC.Loading": "Загрузка…",
+  "LAZYMUSIC.PlaylistEmpty": "Плейлист пуст",
   "LAZYMUSIC.ChoosePlaylist": "Выберите плейлист или найдите треки",
   "LAZYMUSIC.NothingPlaying": "Ничего не играет",
   "LAZYMUSIC.Shuffle": "Случайный порядок",

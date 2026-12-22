@@ -6,6 +6,13 @@ import { LMSettings } from './settings.mjs';
 
 const YT_BASE = 'https://www.googleapis.com/youtube/v3';
 
+/** Поиск отдаёт названия для вставки в HTML: «Don&#39;t» вместо «Don't». */
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+export const plain = s => String(s ?? '').replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (whole, dec, hex, name) => {
+  if (name) return ENTITIES[name.toLowerCase()];
+  try { return String.fromCodePoint(dec ? Number(dec) : parseInt(hex, 16)); } catch { return whole; }
+});
+
 export class YouTubeAPI {
   static get key() { return LMSettings.get('youtubeApiKey'); }
 
@@ -56,12 +63,13 @@ export class YouTubeAPI {
     if (data.error) throw new Error(data.error.message);
     return (data.items || []).map(item => {
       const customName = LMSettings.getTrackName(item.id.videoId);
+      const title = plain(item.snippet.title);
       return {
         id: item.id.videoId,
-        title: item.snippet.title,
-        displayTitle: customName || item.snippet.title,
+        title,
+        displayTitle: customName || title,
         isRenamed: !!customName,
-        artist: item.snippet.channelTitle,
+        artist: plain(item.snippet.channelTitle),
         albumArt: item.snippet.thumbnails?.medium?.url || '',
         source: 'youtube'
       };

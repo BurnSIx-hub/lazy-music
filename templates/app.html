@@ -131,8 +131,10 @@
             </div>
           {{/each}}
           <div class="lm-empty lm-find-none" hidden><p>{{localize 'LAZYMUSIC.FindNone'}}</p></div>
-        {{else if playlist}}
+        {{else if listLoading}}
           <div class="lm-empty"><i class="fas fa-spinner fa-spin"></i> {{localize 'LAZYMUSIC.Loading'}}</div>
+        {{else if emptyText}}
+          <div class="lm-empty"><p>{{emptyText}}</p></div>
         {{else}}
           <div class="lm-empty">
             <i class="fas fa-music"></i>

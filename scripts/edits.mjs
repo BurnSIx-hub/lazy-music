@@ -25,6 +25,8 @@ const RATE = 44100;
  */
 const SHIFT = 2400;
 const TAPE = 2 * 3600 * RATE;
+/** Дольше — не разворачиваем: разобранный звук занял бы сотни мегабайт. */
+const LONGEST = 12 * 60;
 
 const valid = e => e && /^[a-z0-9]{4,24}$/.test(e.key) && ['lead', 'intro', 'body'].every(k => Number.isSafeInteger(e[k]) && e[k] >= 0);
 
@@ -40,6 +42,11 @@ export const LMEdits = {
     return this._items;
   },
 
+  /** Говорило ли приложение о правках этому браузеру — и прочиталось ли сказанное. */
+  _known() {
+    try { return !!JSON.parse(localStorage.getItem(KEY)); } catch { return false; }
+  },
+
   /** Ответ сводки. Приложение старое и о правках не знает — не трогаем. */
   set(items) {
     if (!items || typeof items !== 'object') return;
@@ -53,6 +60,8 @@ export const LMEdits = {
    * или он старый — спросим при следующей сводке.
    */
   async fetch() {
+    // Пустой список стёр бы файлы: «не знаю» — не то же, что «правок нет»
+    if (!this._known()) return;
     const want = Object.fromEntries(Object.entries(this.items).map(([id, e]) => [id, e.key]));
     const key = JSON.stringify(want);
     if (key === this._asked && Object.entries(want).every(([id, k]) => LMCache.edit(id, k))) return;
@@ -66,12 +75,12 @@ export const LMEdits = {
     } catch { /* помощник не запущен */ }
   },
 
-  /** Трек с правкой, готовый играть: { url, loop } — или null. */
+  /** Трек с правкой, готовый играть: { url, key, loop } — или null. */
   ready(id) {
     const e = this.items[id];
     const url = e && LMCache.edit(id, e.key);
     if (!url) return null;
-    return { url, loop: e.body ? { lead: e.lead, intro: e.intro, body: e.body } : null };
+    return { url, key: e.key, loop: e.body ? { lead: e.lead, intro: e.intro, body: e.body } : null };
   },
 };
 
@@ -123,6 +132,7 @@ const tapes = new Map();
 
 /** Адрес развёрнутой петли. */
 export function loopTape(url, loop) {
+  if (loopLength(loop) > LONGEST) return Promise.reject(new Error('петля длинная'));
   const key = `${url}|${loop.intro}|${loop.body}`;
   if (!tapes.has(key)) {
     // Два последних: прежний трек ещё доигрывает, пока разбирается новый

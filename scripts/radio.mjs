@@ -13,6 +13,8 @@
  * Вкуса (дизлайков), как в приложениях, у модуля нет — круги не просеиваются.
  */
 
+import { LMSettings } from './settings.mjs';
+
 const HELPER   = 'http://127.0.0.1:8766';
 const HOPS = 2;
 const HOP_DEPTH = 20;
@@ -48,6 +50,7 @@ async function helper(path) {
 async function probe(urls, perUrl) {
   const q = new URLSearchParams(urls.map(u => ['u', u]));
   q.set('n', String(perUrl));
+  q.set('dpi', LMSettings.get('dpiBypass') ? '1' : '0');
   return (await helper(`/api/probe?${q}`)).rows ?? [];
 }
 

@@ -26,7 +26,10 @@ Get-ChildItem $stage -Recurse -Filter '*cookies*' | Remove-Item -Force
 New-Item -ItemType Directory -Force $release | Out-Null
 $zipPath = Join-Path $release 'module.zip'
 if (Test-Path $zipPath) { Remove-Item $zipPath }
-Compress-Archive -Path "$stage\*" -DestinationPath $zipPath
+# Не Compress-Archive: он пишет пути через «\», и на Linux и Mac Foundry
+# развернул бы модуль одной кучей файлов
+& "$env:SystemRoot\System32\tar.exe" -a -c -f $zipPath -C $stage (Get-ChildItem $stage).Name
+if ($LASTEXITCODE) { throw 'Архив не собрался' }
 Copy-Item (Join-Path $root 'module.json') (Join-Path $release 'module.json') -Force
 Remove-Item $stage -Recurse -Force
 

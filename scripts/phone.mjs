@@ -190,12 +190,13 @@ export const LMPhone = {
     if (plan.removed) LMSettings.backup('phone');
     // Недостающие заводим через сам модуль: идентификатор должен начинаться
     // с `custom-`, иначе кнопка удаления списка его не признает
+    const made = new Map();
     for (const entry of plan.lists) {
-      if (entry.isNew) LMSettings.createCustomPlaylist(entry.name);
+      if (entry.isNew) made.set(entry, LMSettings.createCustomPlaylist(entry.name).id);
     }
     const all = LMSettings.getCustomPlaylists();
     for (const entry of plan.lists) {
-      const pl = all.find(p => same(p.name, entry.name));
+      const pl = all.find(p => made.has(entry) ? p.id === made.get(entry) : same(p.name, entry.name));
       if (pl) pl.tracks = entry.keep;
     }
     LMSettings.saveCustomPlaylists(all);

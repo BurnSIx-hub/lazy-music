@@ -634,6 +634,8 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
   // Местный TLS-сервер для front: соединения к нему ждут по своему порту
   let mitmL = null;
   const waiting = new Map();
+  // Местный сервер мог принять соединение раньше, чем его начали ждать
+  const early = new Map();
   function mitmListener() {
     if (mitmL) return mitmL;
     mitmL = Deno.listenTls({ hostname: '127.0.0.1', port: 0, cert: LOCAL_CERT, key: LOCAL_KEY });
@@ -641,7 +643,10 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
       try {
         for await (const c of mitmL) {
           const res = waiting.get(c.remoteAddr.port);
-          if (res) { waiting.delete(c.remoteAddr.port); res(c); } else try { c.close(); } catch {}
+          const port = c.remoteAddr.port;
+          if (res) { waiting.delete(port); res(c); continue; }
+          early.set(port, c);
+          setTimeout(() => { if (early.get(port) === c) { early.delete(port); try { c.close(); } catch {} } }, 5000);
         }
       } catch {}
     })();
@@ -696,7 +701,9 @@ export function startProxy(strategy, { log = () => {}, gapMs = 10, connect = nul
         const L = mitmListener();
         const inner = await Deno.connect({ hostname: '127.0.0.1', port: L.addr.port });
         open.add(inner);
-        const plainP = new Promise(res => waiting.set(inner.localAddr.port, res));
+        const port = inner.localAddr.port;
+        const plainP = early.has(port) ? Promise.resolve(early.get(port)) : new Promise(res => waiting.set(port, res));
+        early.delete(port);
         if (req.rest.length) await writeAll(inner, req.rest);
         const r1 = pump(client, inner, false).catch(() => {});
         const r2 = pump(inner, client, false).catch(() => {});

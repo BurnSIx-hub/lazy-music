@@ -36,9 +36,9 @@ globalThis.game = {
   world: { title: 'Тест' },
   i18n: { localize: k => k, format: (k, d) => `${k} ${JSON.stringify(d)}` },
   settings: { get: (ns, k) => (k === 'globalPlaylistVolume' ? 1 : settingVals[k] ?? null), set: async () => {}, register: () => {} },
-  socket: { on: (n, f) => socketHandlers.push(f), emit: (n, d) => emitted.push(d) },
+  socket: { on: (n, f) => { if (n !== 'connect') socketHandlers.push(f); }, emit: (n, d) => emitted.push(d) },
 };
-let lastAudio = null;
+let lastAudio = null, gmAudio = null;
 const cacheFiles = [];
 // Кэш до 2.12.0 — в папке модуля; помощник переносит его, но модуль читает и старое место
 const oldCacheFiles = [];
@@ -113,7 +113,7 @@ await slow;
 ok(LMCache.get('dQw4w9WgXcQ') === 'lazy-music-cache/new.m4a', 'кэш: переименование во время обхода не теряется');
 cacheFiles.length -= 2;
 await LMCache.refresh();
-localStorage.setItem('lazy-music-sync-to-players', 'true');
+settingVals.syncToPlayers = true;
 
 const save = lists => LMSettings.quietly(() => LMSettings.saveCustomPlaylists(lists));
 const fresh = () => save([
@@ -240,6 +240,7 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
 {
   const app = await mkApp();
   await play(app, 2);                    // a3
+  gmAudio = lastAudio;
   app.position = 1;                      // окно было закрыто — значение старое
   lastAudio.currentTime = 50;            // а плеер ушёл на 50-ю секунду
   let seeked = null;
@@ -347,6 +348,67 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   emitted.length = 0;
 }
 
+// 8⅞. Игрок: место и пауза переживают загрузку, громкость Мастера — с командой,
+// петля глушит прежний трек, YouTube встаёт по последнему желанию Мастера
+{
+  const fire = (a, e) => (a.l[e] ?? []).forEach(f => f());
+  game.user = users.get('p1');
+  const file = (id, more = {}) => ({ videoId: id, streamUrl: `lazy-music-cache/${id}.m4a`, ...more });
+  const go = (p, o = {}) => PlayerReceiver.play(p, { showBanner: false, ...o });
+  go(file('t1', { position: 10, gmVolume: 0.4 }));
+  const audio = lastAudio;
+  PlayerReceiver.seek(77);
+  ok(audio.currentTime !== 77, 'игрок: перемотка, пока грузится, прежний трек не трогает');
+  fire(audio, 'loadedmetadata'); await sleep(5);
+  ok(Math.abs(audio.currentTime - 77) < 1 && Math.abs(audio.volume - 0.4) < 1e-6, 'игрок: открывшись, встал на перемотанное место, громкость Мастера — из команды', `${audio.currentTime} ${audio.volume}`);
+  go(file('t2', { position: 30 }));
+  await sleep(300);
+  fire(audio, 'loadedmetadata'); await sleep(5);
+  ok(audio.currentTime > 30.2 && audio.currentTime < 31, 'игрок: пока файл грузился, трек ушёл вперёд — догоняет', String(audio.currentTime));
+  go(file('t3')); await sleep(200);
+  fire(audio, 'loadedmetadata'); await sleep(5);
+  ok(audio.currentTime === 0, 'игрок: начало трека при загрузке не проглатывается');
+  // Петля: прежний замолкает сразу, даже если сам был петлёй; сторож снят
+  audio.src = 'blob:прежняя'; audio.paused = false;
+  let ready; fetchImpl = () => new Promise(r => { ready = r; });
+  go(file('t4', { loop: { lead: 0, intro: 0, body: 44100 } }));
+  ok(audio.paused && !PlayerReceiver._watchdogInterval && PlayerReceiver.looping(), 'игрок: петля готовится — прежний молчит, сторож его не поднимет');
+  PlayerReceiver.stop();
+  ok(!PlayerReceiver.looping(), 'игрок: «стоп» — петли нет');
+  fetchImpl = async () => { throw new Error('нет сети'); };
+  // Файл не открылся — один раз переспросить Мастера
+  go(file('t5')); emitted.length = 0;
+  fire(audio, 'error'); fire(audio, 'error'); await sleep(1600);
+  ok(emitted.filter(d => d.action === 'state-request').length === 1, 'игрок: файл не открылся — переспросил Мастера один раз');
+  // YouTube: пока плеер грузился, пришли другой трек, перемотка и пауза
+  const said = [];
+  let ev;
+  globalThis.YT = { Player: class {
+    constructor(_, o) { ev = o.events; ev.me = this; }
+    setVolume() {} getPlayerState() { return this.st ?? -1; }
+    playVideo() { said.push('play'); } stopVideo() { said.push('stop'); } seekTo(p) { said.push(`seek ${p}`); }
+    loadVideoById(a) { said.push(`load ${a.videoId} ${a.startSeconds}`); } cueVideoById(a) { said.push(`cue ${a.videoId} ${a.startSeconds}`); }
+  } };
+  const { PlayerReceiver: PR } = await import(ROOT + 'player-receiver.mjs?yt');
+  const yt = (id, position = 0) => PR.play({ videoId: id, source: 'youtube', position }, { showBanner: false });
+  yt('y1'); yt('y2', 5); PR.seek(40); PR.pause();
+  ev.onReady({ target: ev.me });
+  ok(said.join() === 'cue y2 40', 'YouTube: открылся на последнем треке, месте и на паузе', said.join());
+  ev.me.st = 5; said.length = 0; PR.seek(50);
+  ok(said.join() === 'cue y2 50', 'YouTube: перемотка на паузе ролик не запускает', said.join());
+  said.length = 0; yt('y3', 7);
+  ok(said[0] === 'load y3 7' && !!PR._watchdogInterval, 'YouTube: следующий ролик — тоже под сторожем', said.join());
+  ev.onError({ data: 150 });
+  ok(!PR._watchdogInterval, 'YouTube: ролик запрещён — сторож его не дёргает');
+  PR.stop(); said.length = 0;
+  ev.onReady({ target: ev.me });
+  ok(said.join() === 'stop', 'YouTube: «стоп» до готовности — сам не заиграет');
+  delete globalThis.YT;
+  PR.stop(); PlayerReceiver.stop(); PlayerReceiver.setGMVolume(1);
+  game.user = users.get('gm1');
+  emitted.length = 0;
+}
+
 // 9. Сокет: второй Мастер слушает, ведущий — нет
 {
   const got = [];
@@ -378,6 +440,19 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   game.user = users.get('p1');
   await deliver({ action: 'state-request', senderId: 'p2' });
   ok(asked.length === 2, 'игрок на вопросы не отвечает');
+
+  // Мастер перезагрузил страницу: петля у игроков замолкает, трек — доигрывает
+  let stopped = 0, circle = true;
+  const { stop: stop0, looping: looping0 } = PlayerReceiver;
+  PlayerReceiver.stop = () => stopped++; PlayerReceiver.looping = () => circle;
+  await deliver({ action: 'play', payload: { id: 'x' }, senderId: 'gm1' });
+  await deliver({ action: 'gone', senderId: 'agm' });
+  ok(stopped === 0, 'ушёл другой Мастер — петля играет');
+  circle = false; await deliver({ action: 'gone', senderId: 'gm1' });
+  ok(stopped === 0, 'ушёл ведущий, играет обычный трек — доиграет');
+  circle = true; await deliver({ action: 'gone', senderId: 'gm1' });
+  ok(stopped === 1, 'ушёл ведущий — петля замолчала');
+  PlayerReceiver.stop = stop0; PlayerReceiver.looping = looping0;
 
   // Мастер без своего трека не отвечает «ничего не играет»
   game.user = users.get('gm1');
@@ -474,6 +549,7 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   const names = LMSettings.getCustomPlaylists().map(p => p.name);
   ok(names.join('|') === 'Бой|бой (2)|LAZYMUSIC.NewCustomPlaylist', 'одноимённый список получил «(2)», пустое имя — обычное', names.join('|'));
   ok(LMSettings.getCustomPlaylists()[1].tracks.length === 2, 'треки второго на месте');
+  ok(LMSettings._uniqueName('Лучшее (2024)', new Set(['лучшее'])) === 'Лучшее (2024)', 'свободное имя с годом в скобках не трогаем');
   ok(LMSettings.createCustomPlaylist('БОЙ').name === 'БОЙ (3)', 'новый список с занятым именем — с номером');
   ok(LMSettings.findCustomByName(' бой (2) ')?.id === 'custom-b', 'поиск списка по имени без регистра');
   ok(new Set(LMHub.snapshot().playlists.map(p => p.name.toLowerCase())).size === 4, 'в сводку уходят разные имена');
@@ -587,6 +663,51 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   app._loadingId = null;
 }
 
+// 17½. Мастер: пауза, «стоп» и другой трек, пока новый готовится
+{
+  const app = await mkApp();
+  let give;
+  fetchImpl = () => new Promise(r => { give = () => r({ ok: true, status: 200, json: async () => ({ ready: true, url: 'lazy-music-cache/new.m4a' }) }); });
+  const start = async id => { app.track = T(id); app.playing = true; app._held = false; const p = app._playTrack(id); await sleep(5); return p; };
+  await play(app, 0); await sleep(5);
+  let done = (app.track = T('q1'), app.playing = true, app._playTrack('q1')); await sleep(5);
+  ok(app._currentPlaybackPayload() === null && app._readPosition() === 0, 'трек качается — игроку не отдаём прежний файл под новым именем');
+  emitted.length = 0;
+  app._togglePlay();
+  ok(!app.playing && gmAudio.paused && emitted.some(d => d.action === 'pause'), 'пауза во время загрузки: прежний замолк');
+  give(); await done; await sleep(5);
+  const st = emitted.find(d => d.action === 'state')?.payload.playback;
+  ok(gmAudio.paused && st?.playing === false && st.track.videoId === 'q1' && !emitted.some(d => d.action === 'play'), 'и новый не заиграл — ни здесь, ни у игроков');
+  app._togglePlay();
+  ok(app.playing && !gmAudio.paused && emitted.at(-1).action === 'play' && emitted.at(-1).payload.gmVolume === app.gmVolume, '«играй» — пошёл, с громкостью Мастера');
+  done = (app.track = T('q2'), app._playTrack('q2')); await sleep(5);
+  app._stop(); emitted.length = 0; give(); await done;
+  ok(!app.track && !emitted.length, '«стоп» во время загрузки — трек не вернулся');
+  // Ошибка трека, а за секунду включили другой — его не перелистываем
+  await play(app, 1); app._skippedIds = null; app.relayMode = false;
+  app._onYTError({ data: 150 });
+  await play(app, 3); await sleep(1000);
+  ok(app.track.id === 'a4', 'ошибка прежнего трека не перелистывает включённый вручную', app.track.id);
+  fetchImpl = async () => { throw new Error('нет сети'); };
+}
+
+// 17¾. Поиск: показывается последний, неудачный ничего не меняет
+{
+  const app = await mkApp();
+  const { plain } = await import(ROOT + 'youtube-api.mjs');
+  ok(plain('Don&#39;t &amp;amp; &quot;x&quot; &lt;3 &неизвестно;') === 'Don\'t &amp; "x" <3 &неизвестно;', 'поиск: названия без &#39;');
+  await app._search('x');
+  ok(!app.searchMode && app.tracks.length === 5, 'поиск не вышел — открытый список на месте');
+  const answers = [];
+  fetchImpl = () => new Promise(r => answers.push(id => r({ json: async () => ({ items: [{ id: { videoId: id }, snippet: { title: id, channelTitle: '' } }] }) })));
+  const one = app._search('1'), two = app._search('2');
+  answers[1]('new'); await two; answers[0]('old'); await one;
+  ok(app.searchResults[0].id === 'new', 'поиск: опоздавший ответ прежнего не подменяет новый');
+  app.searchMode = false; app.playlist = { id: 'pl' }; app.tracks = [];
+  ok(app._getData().emptyText === 'LAZYMUSIC.PlaylistEmpty' && !app._getData().listLoading, 'пустой плейлист — «пуст», а не вечная загрузка');
+  fetchImpl = async () => { throw new Error('нет сети'); };
+}
+
 // 18. YouTube просит «не бот»: Мастеру — подсказка про cookies (не чаще раза в 5 мин),
 //     а пропуск трека объясняет, почему не скачался
 {
@@ -623,6 +744,10 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   await LMCache.refresh();
   ok(!LMCache.has('dQw4w9WgXcQ') && !LMCache.has('e1') && !!LMCache.edit('dQw4w9WgXcQ', 'abcd1234'), 'правка: файл с ней — не обычный трек');
   let asked = null;
+  fetchImpl = async () => { asked = 'спросил'; return { ok: false }; };
+  localStorage.removeItem('lazy-music-edits');
+  await LMEdits.fetch();
+  ok(asked === null, 'правка: приложение ещё ничего не говорило — помощнику пустой список не шлём');
   fetchImpl = async (u, o) => { asked = [u, o?.body]; return { ok: true, json: async () => ({ urls: { 'a2~key12345': 'lazy-music-cache/a2.edit-key12345.mp3', 'a3~plain1234': 'lazy-music-cache/a3.edit-plain1234.mp3' } }) }; };
   await LMEdits.set({ a2: { key: 'key12345', ...loop }, a3: { key: 'plain1234', lead: 0, intro: 0, body: 0 }, плохая: { key: '../x', lead: 0, intro: 0, body: 0 } });
   ok(asked?.[0].endsWith('/api/edits') && asked[1] === '{"a2":"key12345","a3":"plain1234"}', 'правка: помощнику — список ключей, негодное отброшено', asked?.[1]);
@@ -654,12 +779,16 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   const sent = emitted.find(d => d.action === 'play')?.payload;
   ok(sent?.streamUrl === 'lazy-music-cache/a2.edit-key12345.mp3' && sent.loop?.body === 441000, 'правка: игрокам — файл и петля');
   await sleep(60);
-  ok(app._loadingId === null && app._streamPlay(3).loop?.body === 441000, 'правка: петля развернулась, продолжение — тоже с ней');
+  ok(app._loadingId === null && app._playPayload(3).loop?.body === 441000, 'правка: петля развернулась, продолжение — тоже с ней');
   app.playing = true;
   const late = app._currentPlaybackPayload();
   ok(late.track.loop?.body === 441000 && late.track.streamUrl.endsWith('.mp3'), 'правка: вошедшему посреди трека — тоже с петлёй');
   await app._playTrack('a1').catch(() => {});
   ok(app._loop === null, 'правка: следующий обычный трек — без петли');
+  app.track = T('a2'); await app._playTrack('a2');
+  ok(app._sound() === 'a2~key12345', 'правка: громкость меряется отдельно от исходного трека', app._sound());
+  const { loopTape } = await import(ROOT + 'edits.mjs');
+  ok(await loopTape('x', { lead: 0, intro: 0, body: 44100 * 3600 }).then(() => false, () => true), 'петля: часовая не разворачивается в памяти');
   delete globalThis.OfflineAudioContext;
   LMEdits.set({});
 }

@@ -116,7 +116,7 @@ export const LMOffline = {
         const t = this.tracks().find(x => !LMCache.has(x.id) && !this.failed.has(x.id));
         if (!t) return;
         const own = LMSettings.getTrackName(t.id);
-        const q = new URLSearchParams({ id: t.id, a: t.artist || '', t: t.title || '', nosc: '1' });
+        const q = new URLSearchParams({ id: t.id, a: t.artist || '', t: t.title || '', nosc: '1', dpi: LMSettings.get('dpiBypass') ? '1' : '0' });
         if (own) q.set('n', own);
         let data;
         try {

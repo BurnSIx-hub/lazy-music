@@ -151,6 +151,11 @@ export class LMApp extends HandlebarsApp {
     this.radioView    = null;
     this.relayMode    = false; // true — текущий трек играет через наш сервер, не через YT-iframe
     this._helperAlive = null;  // null — ещё не проверяли
+    this._playSeq     = 0;     // номер запуска: ответ прежнего запуска уже никому не нужен
+    this._downloading = false; // выбранный трек качается, в плеере пока прежний
+    this._held        = false; // паузу нажали, пока трек готовился
+    this._listLoading = false; // открытый плейлист ещё читается с YouTube
+    this._searchSeq   = 0;
   }
 
   // ── v14 ApplicationV2 options ─────────────────────────────────────────────
@@ -246,7 +251,13 @@ export class LMApp extends HandlebarsApp {
 
   /** Множитель громкости играющего трека. У YouTube-плеера своя громкость — 1. */
   _trackGain() {
-    return this.relayMode && this.track ? LMLoudness.gain(this.track.id) : 1;
+    return this.relayMode && this.track ? LMLoudness.gain(this._sound()) : 1;
+  }
+
+  /** Под чем записана громкость играющего: правка звучит иначе, чем сам трек. */
+  _sound() {
+    const id = this.track?.id;
+    return this._soundId?.split('~')[0] === id ? this._soundId : id;
   }
 
   _applyGMAudioVol() {
@@ -257,7 +268,7 @@ export class LMApp extends HandlebarsApp {
   _pushTrackGain() {
     this._applyGMAudioVol();
     if (this.track && this.relayMode && this._syncEnabled()) {
-      LMSocket.emit('gain', { id: this.track.id, gain: LMLoudness.gain(this.track.id) });
+      LMSocket.emit('gain', { id: this.track.id, gain: LMLoudness.gain(this._sound()) });
     }
     this._drawTrackGain();
   }
@@ -273,7 +284,7 @@ export class LMApp extends HandlebarsApp {
       try {
         const l = await measureUrl(new URL(url, window.location.href).href);
         LMLoudness.setLoudness(id, l);
-        if (this.track?.id === id && this.relayMode) this._pushTrackGain();
+        if (this._sound() === id && this.relayMode) this._pushTrackGain();
       } catch (e) {
         console.warn('Lazy Music | замер громкости не вышел:', id, e?.message ?? e);
       }
@@ -302,7 +313,7 @@ export class LMApp extends HandlebarsApp {
   /** Тише или громче этот трек — шагом ADJ_STEP дБ, запоминается. */
   _adjustTrackGain(dir) {
     if (!this.track || !this.relayMode) return;
-    LMLoudness.adjust(this.track.id, dir);
+    LMLoudness.adjust(this._sound(), dir);
     this._pushTrackGain();
   }
 
@@ -313,7 +324,7 @@ export class LMApp extends HandlebarsApp {
     const on = !!this.track && this.relayMode;
     box.toggleAttribute('hidden', !on);
     if (!on) return;
-    const db = Math.round(LMLoudness.gainDb(this.track.id));
+    const db = Math.round(LMLoudness.gainDb(this._sound()));
     const label = box.querySelector('#lm-tg-db');
     label.textContent = db ? `${db < 0 ? '−' : '+'}${Math.abs(db)} ${L('Db')}` : `0 ${L('Db')}`;
     label.title = L('TrackGainHint');
@@ -351,6 +362,8 @@ export class LMApp extends HandlebarsApp {
       // Подсказка «как закэшировать» нужна, только если нескачанное реально есть
       cacheHint: this._helperAlive === false && uncached,
       searchMode: this.searchMode,
+      listLoading: this._listLoading && !this.searchMode,
+      emptyText: this.searchMode ? L('FindNone') : this.playlist ? L('PlaylistEmpty') : '',
       offlineShown: !this.searchMode && !!this.playlist && this.tracks.length > 0,
       offlineOn: !!this.playlist && LMOffline.isOn(this.playlist.id),
       offlineText: this.playlist ? this._offlineText() : '',
@@ -409,6 +422,7 @@ export class LMApp extends HandlebarsApp {
     on('#lm-clear-search',    'click', () => {
       const input = root.querySelector('#lm-search-input');
       if (input) input.value = '';
+      this._searchSeq++;
       this.searchMode = false; this.searchResults = []; this.radioView = null; this._scrollTop = true; this.render(false);
     });
     on('#lm-find-input',      'input', e => { this._finds.set(this.playlist?.id, e.target.value); this._applyFind(); });
@@ -456,6 +470,7 @@ export class LMApp extends HandlebarsApp {
   _onRender(context, options) {
     this._attachListeners(this.element);
     this._applyFind();
+    this._drawTrackGain();
     // Открыли другой список или поиск — его смотрят с начала
     if (this._scrollTop) {
       this._scrollTop = false;
@@ -567,8 +582,10 @@ export class LMApp extends HandlebarsApp {
     const pl = this.playlists.find(p => p.id === id);
     if (!pl) return;
     this.playlist = pl;
+    this._searchSeq++;
     this.searchMode = false; this.searchResults = []; this.radioView = null;
     this._scrollTop = true;
+    this._listLoading = !pl.custom;
 
     // Свой плейлист — треки лежат локально, в сеть ходить не нужно
     if (pl.custom) {
@@ -587,12 +604,13 @@ export class LMApp extends HandlebarsApp {
       const tracks = await YouTubeAPI.getPlaylistItems(id);
       if (this.playlist?.id !== id) return; // пока грузился, открыли другой
       this.tracks = tracks;
+      this._listLoading = false;
       LMOffline.seen(id, tracks);
       this.render(false);
       this._syncCacheState();
     } catch (e) {
       ui.notifications.error(LF('LoadFailed', { error: e.message }));
-      if (this.playlist?.id === id) { this.playlist = null; this.render(false); }
+      if (this.playlist?.id === id) { this.playlist = null; this._listLoading = false; this.render(false); }
     }
   }
 
@@ -718,22 +736,34 @@ export class LMApp extends HandlebarsApp {
   }
 
   _currentPlaybackPayload() {
-    if (!this.track) return null;
-    const position = this.relayMode
+    // Пока трек качается, в плеере прежний: скажем, когда новый заиграет
+    if (!this.track || this._downloading) return null;
+    const position = this._loadingId ? 0 : this.relayMode
       ? (loopAt(getGMAudio().currentTime, this._loop) || this.position || 0)
       : (getYTPlayer()?.getCurrentTime?.() || this.position || 0);
-    const track = {
-      ...this.track,
-      videoId: this.track.id,
-      position,
+    return { track: this._playPayload(position), playing: this.playing };
+  }
+
+  /** Команда «играй» игрокам: трек, место, громкость Мастера, у файла — адрес, петля и поправка. */
+  _playPayload(position) {
+    const p = {
+      ...this.track, videoId: this.track.id, position, gmVolume: this.gmVolume,
       title: this.track.displayTitle || this.track.title
     };
     if (this.relayMode) {
-      track.streamUrl = this._relayUrl || getGMAudio().src;
-      track.gain = LMLoudness.gain(this.track.id);
-      track.loop = this._loop ?? null;
+      p.streamUrl = this._relayUrl || getGMAudio().src;
+      p.loop = this._loop ?? null;
+      p.gain = LMLoudness.gain(this._sound());
     }
-    return { track, playing: this.playing };
+    return p;
+  }
+
+  /** Трек готов — игрокам. Мастер успел нажать паузу — пусть откроют и ждут. */
+  _announce() {
+    if (!this._syncEnabled()) return;
+    const track = this._playPayload(0);
+    if (this._held) LMSocket.emit('state', { gmVolume: this.gmVolume, playback: { track, playing: false } });
+    else LMSocket.emit('play', track);
   }
 
   /** Что играет у ведущего Мастера — для журнала раз в минуту (log.mjs). */
@@ -767,10 +797,15 @@ export class LMApp extends HandlebarsApp {
   }
 
   async _setSync(enabled) {
-    const wasEnabled = this._syncEnabled();
-    if (wasEnabled && !enabled) LMSocket.emit('stop');
     await LMSettings.set('syncToPlayers', enabled);
-    if (enabled) this._emitState();
+  }
+
+  /** Трансляцию переключили — здесь или в настройках модуля. Дело ведущего Мастера. */
+  _syncChanged(enabled) {
+    if (this.track) {
+      if (enabled) this._emitState(); else LMSocket.emit('stop');
+    }
+    this.render(false);
   }
 
   syncStateToPlayer(userId) {
@@ -809,6 +844,7 @@ export class LMApp extends HandlebarsApp {
     this.position  = 0;
     this.duration  = 0;
     this.playing   = true;
+    this._held     = false;
 
     this._updateNowPlaying();
 
@@ -985,10 +1021,15 @@ export class LMApp extends HandlebarsApp {
 
 
   async _playTrack(videoId) {
+    const seq = ++this._playSeq;
     this._loadingId = null;
+    this._downloading = false;
+    this._errorHandling = false;
+    this._soundId = videoId;
     // Есть правка из «Мастерской» ПК — играем её
     const edit = LMEdits.ready(videoId);
     if (edit) {
+      this._soundId = `${videoId}~${edit.key}`;
       this._logTrack(videoId, 'edit', { url: edit.url, loop: !!edit.loop });
       this._startFromFile(videoId, edit.url, null, edit.loop);
       return;
@@ -1003,6 +1044,7 @@ export class LMApp extends HandlebarsApp {
     const asked = performance.now();
     // Пока качается, прежний трек доигрывает; его конец — не повод листать
     this._loadingId = videoId;
+    this._downloading = true;
 
     // 1. Нет — просим ретранслятор скачать. Если дольше 1.5 сек, предупреждаем
     const notify = setTimeout(() =>
@@ -1030,8 +1072,9 @@ export class LMApp extends HandlebarsApp {
       }
     }
     clearTimeout(notify);
-    if (this.track?.id !== videoId) return; // пока качалось — включили другой трек
+    if (seq !== this._playSeq) return; // пока качалось — включили другой трек или нажали «стоп»
     this._loadingId = null;
+    this._downloading = false;
 
     this._helperAlive = answered;
 
@@ -1054,16 +1097,11 @@ export class LMApp extends HandlebarsApp {
       this._relayUrl = null;
       _gmAudio?.pause();
       initGMYTPlayer((p) => {
-        if (this.track?.id !== videoId) return;
+        if (seq !== this._playSeq) return;
         p.setVolume(Math.round(Math.min(1, this._getFoundryVol() * this.gmVolume) * 100));
-        p.loadVideoById(videoId);
+        if (this._held) p.cueVideoById(videoId); else p.loadVideoById(videoId);
       });
-      if (this._syncEnabled()) {
-        LMSocket.emit('play', {
-          ...this.track, videoId, position: 0,
-          title: this.track.displayTitle || this.track.title
-        });
-      }
+      this._announce();
       return;
     }
 
@@ -1094,6 +1132,7 @@ export class LMApp extends HandlebarsApp {
 
   /** Играет готовый файл (из кэша или от ретранслятора) и рассылает игрокам. */
   _startFromFile(videoId, url, source = null, loop = null) {
+    const seq = this._playSeq;
     this.relayMode = true;
     this._loop = loop;
     this._relayUrl = url; // в сокет шлём именно его: относительный путь у каждого клиента свой
@@ -1103,7 +1142,8 @@ export class LMApp extends HandlebarsApp {
     const open = src => {
       audio.src = src;
       audio.loop = !!loop;
-      audio.volume = Math.min(1, this._getFoundryVol() * this.gmVolume * LMLoudness.gain(videoId));
+      audio.volume = Math.min(1, this._getFoundryVol() * this.gmVolume * this._trackGain());
+      if (this._held) return; // паузу нажали, пока трек готовился
       audio.play().catch(e => {
         console.warn('Lazy Music | GM autoplay blocked:', e?.message);
         if (e?.name !== 'AbortError') LMLog.add('blocked', { id: videoId, mode: 'stream', err: e?.name });
@@ -1117,24 +1157,18 @@ export class LMApp extends HandlebarsApp {
         console.warn('Lazy Music | петля не развернулась, играю файл как есть:', e?.message ?? e);
         return url;
       }).then(src => {
-        if (this.track?.id !== videoId || this._relayUrl !== url || this._loadingId !== videoId) return;
+        if (seq !== this._playSeq) return;
         this._loadingId = null;
         open(src);
       });
     } else open(url);
 
-    if (this._syncEnabled()) {
-      LMSocket.emit('play', {
-        ...this.track, videoId, streamUrl: url, position: 0, loop,
-        title: this.track.displayTitle || this.track.title,
-        gain: LMLoudness.gain(videoId)
-      });
-    }
+    this._announce();
 
     // Не замерен — меряем сейчас: первые секунды громкий трек ещё громкий,
     // потом притихает, а дальше всегда играет ровно
     this._drawTrackGain();
-    this._measure(videoId, url);
+    this._measure(this._sound(), url);
     this._prefetchNext(videoId, source);
   }
 
@@ -1177,15 +1211,6 @@ export class LMApp extends HandlebarsApp {
 
   // ── События HTML5-аудио GM (зеркало _onYTState) ───────────────────────────
 
-  /** Команда «играй файл» игрокам — с поправкой громкости трека. */
-  _streamPlay(position) {
-    return {
-      ...this.track, videoId: this.track.id, streamUrl: this._relayUrl || getGMAudio().src, position, loop: this._loop ?? null,
-      title: this.track.displayTitle || this.track.title,
-      gain: LMLoudness.gain(this.track.id)
-    };
-  }
-
   _onAudioEnded() {
     if (!this.relayMode) return;
     // Новый трек ещё качается, а старый доиграл — дальше не листаем:
@@ -1196,14 +1221,14 @@ export class LMApp extends HandlebarsApp {
       a.currentTime = 0;
       a.play().catch(() => {});
       // Перезапускаем и у игроков
-      if (this._syncEnabled() && this.track) LMSocket.emit('play', this._streamPlay(0));
+      if (this._syncEnabled() && this.track) LMSocket.emit('play', this._playPayload(0));
     } else {
       this._next();
     }
   }
 
   _onAudioPlaying() {
-    if (!this.relayMode) return;
+    if (!this.relayMode || this._loadingId) return;
     this.playing  = true;
     this.duration = this._loop ? loopLength(this._loop) : getGMAudio().duration || 0;
     this._skippedIds?.clear();
@@ -1214,7 +1239,7 @@ export class LMApp extends HandlebarsApp {
   }
 
   _onAudioPaused() {
-    if (!this.relayMode) return;
+    if (!this.relayMode || this._loadingId) return;
     this.playing = false;
     this._stopProgress();
     this._updatePlayBtn();
@@ -1248,19 +1273,37 @@ export class LMApp extends HandlebarsApp {
     this._errorHandling = true;
     const name = this.track?.displayTitle || this.track?.title || 'Unknown';
     ui.notifications.warn(LF('StreamError', { name }));
-    setTimeout(() => { this._errorHandling = false; this._next(); }, 1200);
+    this._nextLater();
+  }
+
+  /** Трек не играет — следующий, но не сразу. За это время включили другой — уже не надо. */
+  _nextLater() {
+    const seq = this._playSeq;
+    setTimeout(() => {
+      if (seq !== this._playSeq) return;
+      this._errorHandling = false;
+      this._next();
+    }, 1200);
   }
 
   _togglePlay() {
     if (!this.track) return;
-    if (this.relayMode) {
+    this._held = this.playing;
+    if (this._loadingId) {
+      // Новый трек ещё готовится: пауза дождётся его, а прежний замолкает сразу
+      if (this.playing) {
+        _gmAudio?.pause();
+        getYTPlayer()?.pauseVideo?.();
+        if (this._syncEnabled()) LMSocket.emit('pause');
+      } else if (!this._downloading && this._syncEnabled()) LMSocket.emit('play', this._playPayload(0));
+    } else if (this.relayMode) {
       const a = getGMAudio();
       if (this.playing) {
         a.pause();
         if (this._syncEnabled()) LMSocket.emit('pause');
       } else {
         a.play().catch(() => {});
-        if (this._syncEnabled()) LMSocket.emit('play', this._streamPlay(this._readPosition()));
+        if (this._syncEnabled()) LMSocket.emit('play', this._playPayload(this._readPosition()));
       }
     } else {
       const p = getYTPlayer();
@@ -1270,7 +1313,7 @@ export class LMApp extends HandlebarsApp {
       } else {
         p?.playVideo?.();
         if (this._syncEnabled()) {
-          LMSocket.emit('play', { ...this.track, videoId: this.track.id, position: this._readPosition(), title: this.track.displayTitle || this.track.title });
+          LMSocket.emit('play', this._playPayload(this._readPosition()));
         }
       }
     }
@@ -1280,7 +1323,10 @@ export class LMApp extends HandlebarsApp {
 
   _stop() {
     cancelRadio();
+    this._playSeq++;
     this._loadingId = null;
+    this._downloading = false;
+    this._errorHandling = false;
     getYTPlayer()?.stopVideo?.();
     if (_gmAudio) { _gmAudio.pause(); _gmAudio.removeAttribute('src'); _gmAudio.load(); }
     this.relayMode = false;
@@ -1335,6 +1381,7 @@ export class LMApp extends HandlebarsApp {
   }
 
   _seekTo(pct) {
+    if (this._loadingId) return; // в плеере пока прежний трек
     const dur = this.duration
       || (this.relayMode ? getGMAudio().duration : getYTPlayer()?.getDuration?.())
       || 0;
@@ -1350,19 +1397,12 @@ export class LMApp extends HandlebarsApp {
   // ── YT Events ─────────────────────────────────────────────────────────────
   _onYTState(e) {
     if (this.relayMode) return; // трек идёт через сервер — YT-плеер заглушён
-    if (e.data === 0 && this._loadingId) return; // доиграл прежний, новый ещё качается
+    if (this._loadingId) return; // это прежний, новый ещё качается
     if (e.data === 0) { // ended
       if (this.repeat) {
         getYTPlayer()?.seekTo(0);
         getYTPlayer()?.playVideo();
-        if (this._syncEnabled() && this.track) {
-          LMSocket.emit('play', {
-            ...this.track,
-            videoId: this.track.id,
-            position: 0,
-            title: this.track.displayTitle || this.track.title
-          });
-        }
+        if (this._syncEnabled() && this.track) LMSocket.emit('play', this._playPayload(0));
       }
       else this._next();
     } else if (e.data === 1) { // playing
@@ -1380,7 +1420,8 @@ export class LMApp extends HandlebarsApp {
   }
 
   _onYTError(e) {
-    if (this.relayMode) return; // трек идёт через сервер — ошибки YT не интересны
+    // Трек идёт через сервер или ещё качается — ошибки YT не интересны
+    if (this.relayMode || this._loadingId) return;
     // Защита от одновременных вызовов
     if (this._errorHandling) return;
     LMLog.add('error', { id: this.track?.id, mode: 'yt', code: e.data });
@@ -1406,10 +1447,7 @@ export class LMApp extends HandlebarsApp {
     ui.notifications.warn(LF('TrackSkip', { name, reason: msgs[e.data] || LF('ErrCode', { code: e.data }) }));
 
     // Задержка перед следующим треком — предотвращает быстрый цикл
-    setTimeout(() => {
-      this._errorHandling = false;
-      this._next();
-    }, 1200);
+    this._nextLater();
   }
 
   // ── Радио по треку ────────────────────────────────────────────────────────
@@ -1459,6 +1497,7 @@ export class LMApp extends HandlebarsApp {
   }
 
   _showRadio(queue, title) {
+    this._searchSeq++;
     this.searchMode = true;
     this.searchResults = [...queue];
     this.radioView = title;
@@ -1470,10 +1509,13 @@ export class LMApp extends HandlebarsApp {
   // ── Search ────────────────────────────────────────────────────────────────
   async _search(q) {
     if (!q?.trim()) return;
-    this.searchMode = true;
-    this.radioView = null;
+    const seq = ++this._searchSeq;
     try {
-      this.searchResults = await YouTubeAPI.search(q);
+      const found = await YouTubeAPI.search(q);
+      if (seq !== this._searchSeq) return; // уже ищут другое или открыли плейлист
+      this.searchMode = true;
+      this.radioView = null;
+      this.searchResults = found;
       this._scrollTop = true;
       this.render(false);
       this._syncCacheState();
@@ -1532,6 +1574,7 @@ export class LMApp extends HandlebarsApp {
 
   /** Где сейчас играющий трек — спрашивает сам плеер. */
   _readPosition() {
+    if (this._loadingId) return this.position = 0; // в плеере пока прежний трек
     if (this.relayMode) {
       const a = getGMAudio();
       this.position = loopAt(a.currentTime || 0, this._loop);
