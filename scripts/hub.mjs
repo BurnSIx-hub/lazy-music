@@ -15,6 +15,7 @@
  */
 
 import { LMSettings } from './settings.mjs';
+import { LMEdits } from './edits.mjs';
 
 const BASE = 'http://127.0.0.1:8781';
 const WIRE = 2;
@@ -214,6 +215,8 @@ export const LMHub = {
       const data = await res.json().catch(() => null);
       if (data?.app !== 'lazy-music' || Number(data.version) > WIRE || !data.library) return false;
       this.online = true;
+      // Правки «Мастерской» с библиотекой не связаны: приходят как есть
+      LMEdits.set(data.edits);
 
       // Пока ждали ответа, здесь что-то поправили. Применять нельзя — затрём
       // правку; сводим ещё раз, и она уедет с новой сводкой

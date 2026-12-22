@@ -32,9 +32,17 @@ function decode(raw) {
   try { return decodeURIComponent(raw); } catch { return raw; }
 }
 
+/** Трек с правками из «Мастерской» ПК: «Название [id].edit-<ключ>.mp3» (edits.mjs). */
+function editOf(stem) {
+  const m = /\.edit-([a-z0-9]{4,24})$/.exec(stem);
+  return m ? { id: idOf(stem.slice(0, m.index)), key: m[1] } : null;
+}
+
 export const LMCache = {
   /** videoId → путь к файлу */
   _map: new Map(),
+  /** `videoId~ключ` → путь к файлу с правками */
+  _edits: new Map(),
   _news: new Map(),
   _seq: 0,
 
@@ -44,6 +52,7 @@ export const LMCache = {
    */
   async refresh() {
     const map = new Map();
+    const edits = new Map();
     const since = this._seq;
     for (const dir of CACHE_DIRS) {
       try {
@@ -53,6 +62,8 @@ export const LMCache = {
           const dot  = name.lastIndexOf('.');
           if (dot < 1) continue;
           if (!AUDIO_EXT.includes(name.slice(dot + 1).toLowerCase())) continue;
+          const edit = editOf(name.slice(0, dot));
+          if (edit) { edits.set(`${edit.id}~${edit.key}`, raw); continue; }
           const id = idOf(name.slice(0, dot));
           if (!map.has(id)) map.set(id, raw); // новое место первым
         }
@@ -66,6 +77,7 @@ export const LMCache = {
     // Пока папку обходили, файл скачался или переименовался — верить этому
     for (const [id, n] of this._news) if (n.seq > since) map.set(id, n.url);
     this._map = map;
+    this._edits = edits;
     console.log(`Lazy Music | в кэше треков: ${map.size}`);
     return map;
   },
@@ -74,6 +86,15 @@ export const LMCache = {
   get(id) { return this._map.get(id) ?? null; },
 
   has(id) { return this._map.has(id); },
+
+  /** Путь к треку с правкой или null. */
+  edit(id, key) { return this._edits.get(`${id}~${key}`) ?? null; },
+
+  /** Помощник забрал правки: `videoId~ключ` → путь. */
+  setEdits(urls) { this._edits = new Map(Object.entries(urls)); },
+
+  /** Файл с правкой не открылся. */
+  forgetEdit(id, key) { this._edits.delete(`${id}~${key}`); },
 
   /** Помощник только что скачал трек — запоминаем без повторного обзора. */
   remember(id, url) {

@@ -615,5 +615,54 @@ const syncFromPc = (app, lists) => { save(lists); app._afterLibrarySync({ added:
   delete settingVals.dpiBypass;
 }
 
+// Правки «Мастерской» ПК: свой файл, петля, показ места
+{
+  const { LMEdits, loopAt, loopLength, tapeOf } = await import(ROOT + 'edits.mjs');
+  const loop = { lead: 44100, intro: 88200, body: 441000 };
+  cacheFiles.push(encodeURIComponent('Песня [dQw4w9WgXcQ].edit-abcd1234'), 'e1.edit-key55555');
+  await LMCache.refresh();
+  ok(!LMCache.has('dQw4w9WgXcQ') && !LMCache.has('e1') && !!LMCache.edit('dQw4w9WgXcQ', 'abcd1234'), 'правка: файл с ней — не обычный трек');
+  let asked = null;
+  fetchImpl = async (u, o) => { asked = [u, o?.body]; return { ok: true, json: async () => ({ urls: { 'a2~key12345': 'lazy-music-cache/a2.edit-key12345.mp3', 'a3~plain1234': 'lazy-music-cache/a3.edit-plain1234.mp3' } }) }; };
+  await LMEdits.set({ a2: { key: 'key12345', ...loop }, a3: { key: 'plain1234', lead: 0, intro: 0, body: 0 }, плохая: { key: '../x', lead: 0, intro: 0, body: 0 } });
+  ok(asked?.[0].endsWith('/api/edits') && asked[1] === '{"a2":"key12345","a3":"plain1234"}', 'правка: помощнику — список ключей, негодное отброшено', asked?.[1]);
+  ok(LMEdits.ready('a2')?.loop?.body === 441000 && LMEdits.ready('a3')?.loop === null && !LMEdits.ready('a1'), 'правка: готова только у своих треков');
+  LMEdits.set(undefined);
+  ok(!!LMEdits.ready('a2'), 'правка: старое приложение о них молчит — остаются');
+  ok(loopAt(5, loop) === 5 && loopAt(11.5, loop) === 1.5 && Math.abs(loopAt(1001.5, loop) - 1.5) < 1e-6 && loopLength(loop) === 11, 'петля: место показывается внутри круга');
+
+  // Звук со сдвигом, как у MP3: после склейки круги должны совпасть
+  const wave = i => Math.round(8000 * Math.sin(i * 0.05)) / 32767, shift = 1105, circle = 5000, intro = 3000;
+  const src = i => (i < intro ? wave(i) : wave(intro + ((i - intro) % circle)));
+  const ch = Float32Array.from({ length: intro + circle + 6000 }, (_, i) => (i < shift ? 0 : src(i - shift)));
+  const blob = tapeOf({ length: ch.length, numberOfChannels: 1, getChannelData: () => ch }, { intro, body: circle });
+  const head = new DataView(await blob.slice(0, 44).arrayBuffer());
+  ok(head.getUint32(40, true) === blob.size - 44 && (blob.size - 44) / 4 / 44100 > 7000, 'петля: длина записи сходится, хватает на два часа');
+  const s = new Int16Array(await blob.slice(44, 44 + (intro + circle * 3) * 4).arrayBuffer());
+  let bad = 0;
+  for (let i = shift; i < s.length / 2; i++) if (Math.abs(s[i * 2] / 32767 - src(i - shift)) > 1e-4) bad++;
+  ok(!bad, 'петля: три круга подряд без сбоя на стыках', `расхождений ${bad}`);
+
+  const app = new LMApp();
+  LMApp._instance = app;
+  // Мастер: игрокам уходит адрес MP3 и петля, а не склеенная запись
+  fetchImpl = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) });
+  globalThis.OfflineAudioContext = class { async decodeAudioData() { return { length: 600000, numberOfChannels: 1, getChannelData: () => new Float32Array(600000) }; } };
+  emitted.length = 0;
+  app.queue = [T('a2'), T('a1')]; app.trackIdx = 0; app.track = app.queue[0]; app.relayMode = false;
+  await app._playTrack('a2');
+  const sent = emitted.find(d => d.action === 'play')?.payload;
+  ok(sent?.streamUrl === 'lazy-music-cache/a2.edit-key12345.mp3' && sent.loop?.body === 441000, 'правка: игрокам — файл и петля');
+  await sleep(60);
+  ok(app._loadingId === null && app._streamPlay(3).loop?.body === 441000, 'правка: петля развернулась, продолжение — тоже с ней');
+  app.playing = true;
+  const late = app._currentPlaybackPayload();
+  ok(late.track.loop?.body === 441000 && late.track.streamUrl.endsWith('.mp3'), 'правка: вошедшему посреди трека — тоже с петлёй');
+  await app._playTrack('a1').catch(() => {});
+  ok(app._loop === null, 'правка: следующий обычный трек — без петли');
+  delete globalThis.OfflineAudioContext;
+  LMEdits.set({});
+}
+
 console.log(`\nитого: ${pass} ок, ${fail} ошибок`);
 process.exit(fail ? 1 : 0);

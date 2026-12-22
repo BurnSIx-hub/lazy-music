@@ -65,6 +65,7 @@
   "LAZYMUSIC.HelperDownCache": "Lazy Music: el ayudante no está en marcha. Arranca Foundry con el acceso directo «Foundry VTT (with music)».",
   "LAZYMUSIC.Caching": "⏬ Descargando la pista…",
   "LAZYMUSIC.InCache": "Descargada",
+  "LAZYMUSIC.Edited": "Suena con los cambios hechos en el Taller de la app de PC",
   "LAZYMUSIC.NotInCache": "Sin descargar, necesita el ayudante",
   "LAZYMUSIC.CacheFailed": "Lazy Music: no se ha podido descargar la pista ({error}). Sonará a través de YouTube.",
   "LAZYMUSIC.PlayingSoundcloud": "Lazy Music: YouTube no da audio, suena una copia de SoundCloud.",

@@ -118,6 +118,7 @@
               <div class="lm-track-meta">
                 <div class="lm-track-name {{#if this.isRenamed}}lm-renamed{{/if}}">
                   {{#if this.displayTitle}}{{this.displayTitle}}{{else}}{{this.title}}{{/if}}
+                  {{#if this.edited}}<i class="fas fa-sliders lm-edited" title="{{localize 'LAZYMUSIC.Edited'}}"></i>{{/if}}
                 </div>
                 <div class="lm-track-artist">{{this.artist}}</div>
               </div>

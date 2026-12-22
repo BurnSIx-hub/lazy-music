@@ -65,6 +65,7 @@
   "LAZYMUSIC.HelperDownCache": "Lazy Music: помощник не запущен. Запустите Foundry ярлыком «Foundry VTT (with music)».",
   "LAZYMUSIC.Caching": "⏬ Скачивание трека…",
   "LAZYMUSIC.InCache": "Скачан",
+  "LAZYMUSIC.Edited": "Играет с правками из «Мастерской» на ПК",
   "LAZYMUSIC.NotInCache": "Не скачан, нужен помощник",
   "LAZYMUSIC.CacheFailed": "Lazy Music: не удалось скачать трек ({error}). Играет через YouTube.",
   "LAZYMUSIC.PlayingSoundcloud": "Lazy Music: YouTube не отдаёт звук, играет копия с SoundCloud.",

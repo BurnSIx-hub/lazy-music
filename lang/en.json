@@ -65,6 +65,7 @@
   "LAZYMUSIC.HelperDownCache": "Lazy Music: the helper is not running. Start Foundry with the \"Foundry VTT (with music)\" shortcut.",
   "LAZYMUSIC.Caching": "⏬ Downloading the track…",
   "LAZYMUSIC.InCache": "Downloaded",
+  "LAZYMUSIC.Edited": "Plays with edits made in the PC app Workshop",
   "LAZYMUSIC.NotInCache": "Not downloaded, needs the helper",
   "LAZYMUSIC.CacheFailed": "Lazy Music: could not download the track ({error}). Playing it through YouTube.",
   "LAZYMUSIC.PlayingSoundcloud": "Lazy Music: YouTube gives no audio, playing a SoundCloud copy.",

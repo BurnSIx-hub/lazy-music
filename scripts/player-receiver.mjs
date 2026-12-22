@@ -5,6 +5,7 @@
 
 import { LMMini } from './mini-player.mjs';
 import { LMLog } from './log.mjs';
+import { loopTape, loopAt } from './edits.mjs';
 
 // Громкость: итоговая = foundryVol * gmVol
 let ytPlayer    = null;
@@ -37,6 +38,8 @@ const _vol = () => ({ vol: r2(Math.min(1, foundryVol * gmVol)), fv: r2(foundryVo
  * уже ничего не включает.
  */
 let streamSeq = 0;
+/** Петля играющего трека (edits.mjs) или null. */
+let loop = null;
 /** Ждём щелчка или клавиши, чтобы запустить заблокированный автоплеем звук. */
 let unblock = null;
 
@@ -127,7 +130,7 @@ export class PlayerReceiver {
     if (!id) return null;
     let pos = 0, paused = true;
     if (mode === 'stream') {
-      pos = audioEl?.currentTime ?? 0;
+      pos = loopAt(audioEl?.currentTime ?? 0, loop);
       paused = !!audioEl?.paused;
     } else {
       try { pos = ytPlayer?.getCurrentTime?.() ?? 0; paused = ytPlayer?.getPlayerState?.() !== 1; } catch {}
@@ -148,7 +151,7 @@ export class PlayerReceiver {
     trackGain = payload.streamUrl ? Math.max(0, Math.min(1, Number(payload.gain) || 1)) : 1;
     if (payload.streamUrl) {
       // Аудио с нашего сервера — без YouTube-iframe, ошибки 150 не бывает
-      PlayerReceiver._playStream(payload.streamUrl, payload.position || 0, autoplay);
+      PlayerReceiver._playStream(payload.streamUrl, payload.position || 0, autoplay, payload.loop ?? null);
     } else if (payload.source === 'youtube') {
       PlayerReceiver._playYouTube(payload.videoId || payload.id, payload.position || 0, autoplay);
     }
@@ -204,8 +207,9 @@ export class PlayerReceiver {
 
   // ── Поток с нашего сервера ────────────────────────────────────────────────
 
-  static _playStream(url, position = 0, autoplay = true) {
+  static _playStream(url, position = 0, autoplay = true, circle = null) {
     mode = 'stream';
+    loop = circle;
     const seq = ++streamSeq;
     _dropUnblock();
     ytPlayer?.stopVideo?.();   // глушим YouTube, если играл
@@ -215,6 +219,20 @@ export class PlayerReceiver {
     url = new URL(url, window.location.href).href;
 
     const a = _getAudio();
+    if (circle) {
+      // Прежний трек доигрывать незачем: у Мастера уже новый
+      if (!a.src.startsWith('blob:')) a.pause();
+      loopTape(url, circle).catch(e => {
+        console.warn('Lazy Music | петля не развернулась, играю файл как есть:', e?.message ?? e);
+        return url;
+      }).then(src => { if (seq === streamSeq && mode === 'stream') PlayerReceiver._open(a, src, position, autoplay, seq, true); });
+      return;
+    }
+    PlayerReceiver._open(a, url, position, autoplay, seq, false);
+  }
+
+  static _open(a, url, position, autoplay, seq, circle) {
+    a.loop = circle;
     const start = () => {
       // Пока файл открывался, пришли пауза, стоп, другой трек или YouTube
       if (seq !== streamSeq || mode !== 'stream') return;

@@ -74,6 +74,7 @@ Hooks.once('ready', () => {
     // Сводка своих списков с приложением Lazy Music на этом компьютере.
     // Не запущено — молча пропускается
     Hooks.on('lazyMusicLibrarySynced', change => LMApp._instance?._afterLibrarySync(change));
+    Hooks.on('lazyMusicEdits', () => LMApp._instance?.render(false));
     LMHub.start();
 
     // Плейлисты, отмеченные «скачать», — докачать

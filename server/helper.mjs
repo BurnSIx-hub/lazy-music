@@ -34,6 +34,8 @@
  *   GET /api/cache/status          → { files: n, bytes: n }
  *   POST /api/cache/names {id: {a, t}} → { urls: {id: url} }   (переименовать файлы)
  *   POST /api/cache/keep  [id, …]  → { kept: n }   (плейлисты целиком — не стирать)
+ *   POST /api/edits {id: ключ}     → { urls: {"id~ключ": url} }
+ *        (треки с правками из «Мастерской» приложения на ПК: новое забрать, лишнее стереть)
  *   POST /api/cache/clear          → { cleared: n, freed: bytes }
  *   POST /api/cache/open           → { opened: true }    (открывает cache/ в Проводнике)
  *   GET  /api/ytdlp/version       → { version, ageDays }
@@ -43,7 +45,6 @@
  *   GET  /api/deezer?path=/artist/…  → ответ api.deezer.com как есть (у него нет CORS)
  */
 
-const PORT  = 8766;
 const HERE  = import.meta.dirname;            // %LOCALAPPDATA%\lazy-music\helper или …\server
 const BIN   = `${HERE}\\bin`;
 const LOG   = `${HERE}\\helper.log`;
@@ -54,6 +55,10 @@ function argValue(name) {
   return i >= 0 ? Deno.args[i + 1] ?? null : null;
 }
 
+// Для самопроверки: --port и --hub, чтобы не задеть работающие
+const PORT      = Number(argValue('--port')) || 8766;
+/** Приложение Lazy Music на этом же компьютере. */
+const HUB       = argValue('--hub') ?? 'http://127.0.0.1:8781';
 const MODULE    = argValue('--module') ?? `${HERE}\\..`;   // …\Data\modules\lazy-music
 const DATA      = `${MODULE}\\..\\..`;                     // …\Data — её раздаёт Foundry
 const CACHE_URL = 'lazy-music-cache';
@@ -108,6 +113,50 @@ function idOf(stem) {
   if (ID_RE.test(stem)) return stem;
   return /^(?:.* )?\[([A-Za-z0-9_-]{11})\]$/.exec(stem)?.[1] ?? null;
 }
+
+/** «Название [id].edit-<ключ>» — трек с правками; обычным он не считается. */
+function editOf(stem) {
+  const m = /\.edit-([a-z0-9]{4,24})$/.exec(stem);
+  const id = m && idOf(stem.slice(0, m.index));
+  return id ? { id, key: m[1] } : null;
+}
+
+/**
+ * Привести треки с правками в соответствие: `want` — { id: ключ }. Чего нет —
+ * забрать у приложения, прежние правки и отменённые — стереть.
+ */
+async function syncEdits(want) {
+  const have = new Map();
+  try {
+    for (const e of [...Deno.readDirSync(CACHE)]) {
+      const edit = e.isFile && audioName(e.name) ? editOf(stemOf(e.name)) : null;
+      if (!edit) continue;
+      if (want[edit.id] === edit.key) have.set(`${edit.id}~${edit.key}`, e.name);
+      else try { Deno.removeSync(`${CACHE}\\${e.name}`); } catch {} // играет прямо сейчас — в другой раз
+    }
+  } catch {}
+  for (const [id, key] of Object.entries(want)) {
+    const full = `${id}~${key}`;
+    if (have.has(full)) continue;
+    try {
+      const r = await fetch(`${HUB}/api/edit/${full}`, { signal: AbortSignal.timeout(30000) });
+      if (!r.ok) { await r.body?.cancel(); throw new Error(`HTTP ${r.status}`); }
+      const plainFile = cachedFile(id);
+      const file = `${plainFile ? stemOf(plainFile) : id}.edit-${key}.mp3`;
+      await Deno.mkdir(CACHE, { recursive: true });
+      await Deno.writeFile(`${CACHE}\\${file}.part`, new Uint8Array(await r.arrayBuffer()));
+      Deno.renameSync(`${CACHE}\\${file}.part`, `${CACHE}\\${file}`);
+      have.set(full, file);
+      log(`🎛️ Трек с правками: ${file}`);
+    } catch (e) {
+      log(`⛔ ${id}: правку из приложения не забрал: ${e.message ?? e}`);
+    }
+  }
+  return Object.fromEntries([...have].map(([k, file]) => [k, urlOf(file)]));
+}
+
+/** Две сводки подряд не качают одно и то же дважды. */
+let editsLine = Promise.resolve();
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
 const plain = s => String(s ?? '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, e) => {
@@ -184,7 +233,7 @@ function trimCache() {
   const keep = kept();
   try {
     for (const e of Deno.readDirSync(CACHE)) {
-      if (!e.isFile || e.name === 'kept.json' || keep.has(idOf(stemOf(e.name)))) continue;
+      if (!e.isFile || e.name === 'kept.json' || keep.has(idOf(stemOf(e.name))) || editOf(stemOf(e.name))) continue;
       const p = `${CACHE}\\${e.name}`;
       const st = Deno.statSync(p);
       files.push({ p, size: st.size, mtime: st.mtime?.getTime() ?? 0 });
@@ -784,6 +833,17 @@ async function handler(req) {
       }
     } catch {}
     return json({ urls }, 200, origin);
+  }
+
+  if (u.pathname === '/api/edits') {
+    if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, origin);
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'bad list' }, 400, origin);
+    const want = Object.fromEntries(Object.entries(body)
+      .filter(([id, key]) => ID_RE.test(id) && /^[a-z0-9]{4,24}$/.test(key)).slice(0, 2000));
+    const job = editsLine.then(() => syncEdits(want));
+    editsLine = job.catch(() => {});
+    return json({ urls: await job }, 200, origin);
   }
 
   if (u.pathname === '/api/cache/keep') {
